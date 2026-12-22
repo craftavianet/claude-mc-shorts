@@ -54,7 +54,7 @@ final class Plan {
 		for (float[] w : slow) if (t >= w[0] && t < w[1]) return w[2];
 		return 20f;
 	}
-	int exportWidth = 1080, exportHeight = 1920, exportFps = 30;
+	int exportWidth = 1080, exportHeight = 1920, exportFps = 60;
 	long exportTimeOfDay = -1;   // draw the export at this time of day (e.g. record at night so zombies don't burn, show it at 1000)
 
 	/** Something that happens at a tick: a fixed t, or `delay` ticks after a named event fires. */

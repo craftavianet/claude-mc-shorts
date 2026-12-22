@@ -29,7 +29,7 @@ final class Props {
 		double[] at = {0, 0, 0};
 		double size = 1, yaw = 0, height = -1;
 		int inTicks = -1, outTicks = 8;
-		boolean glint, glow, bright, bold, settled;
+		boolean glint, glow, bright, brightSet, bold, settled;
 		String rich;          // a full text component (JSON), e.g. several coloured lines for an item tooltip
 		int background = 0;   // text background colour, ARGB (0 = none)
 		String components;   // extra item components, e.g. {"minecraft:profile": {"texture": "sceneengine:entity/die"}}
@@ -78,7 +78,7 @@ final class Props {
 			}
 			if (o.has("follow")) p.follow = o.get("follow").getAsString();   // ride along with "player", a label like "zombie#1", a type or "tag:x"
 			if (o.has("glow")) p.glow = o.get("glow").getAsBoolean();
-			if (o.has("bright")) p.bright = o.get("bright").getAsBoolean();
+			if (o.has("bright")) { p.bright = o.get("bright").getAsBoolean(); p.brightSet = true; }
 			if (o.has("interp")) p.interp = o.get("interp").getAsInt();
 			if (o.has("delay")) p.delay = o.get("delay").getAsInt();
 			if (o.has("scale")) p.scale = Plan.vec(o.get("scale"));
@@ -164,6 +164,7 @@ final class Props {
 		double[] a = base(p, u);   // {ox, oy, oz, sx, sy, sz, pitch, yaw, roll}
 		for (int i = 3; i < 6; i++) a[i] *= p.size * (p.text != null ? 4 : 1);   // text: size 1 = one block-tall line
 		a[7] += p.yaw;
+		if (p.text != null) a[6] = a[7] = 0;   // text already faces the camera: turning it too shows its back, mirrored and cut off (roll still tilts it)
 		double h = a[4];
 		double v = (u + 1) / (double) p.inTicks;
 		switch (p.inAnim) {
@@ -267,6 +268,14 @@ final class Props {
 		}
 	}
 
+	/** Text and "bright" props always glow. A dropping prop is lit like open air (it dims at night): a display takes the
+	 *  light of the block it stands in, so it used to fall almost black when a block already filled its landing spot. */
+	static String light(Prop p) {
+		if (p.bright || p.text != null) return ",brightness:{sky:15,block:15}";
+		if (!p.brightSet && p.inAnim.equals("drop")) return ",brightness:{sky:15,block:0}";
+		return "";
+	}
+
 	static String pos(double[] v) { return String.format(Locale.ROOT, "~%.3f ~%.3f ~%.3f", v[0], v[1], v[2]); }
 
 	static void tick(MinecraftServer s, int t) {
@@ -296,7 +305,7 @@ final class Props {
 				// "in": none = there at once, at full size (a counter's next number); every other entrance starts from nothing
 				double[] first = p.inAnim.equals("none") ? pose(p, t) : null;
 				Director.cmd(s, "summon " + what + ",Tags:[\"se_prop\",\"" + p.tag() + "\"]"
-					+ ",interpolation_duration:1" + (p.follow != null ? ",teleport_duration:1" : "") + (p.glow ? ",Glowing:1b" : "") + (p.bright || p.text != null ? ",brightness:{sky:15,block:15}" : "")   /* text always glows: true colours at dusk and under shaders */ + "," + transform(p, first != null ? first : HIDDEN_POSE) + "}");
+					+ ",interpolation_duration:1" + (p.follow != null ? ",teleport_duration:1" : "") + (p.glow ? ",Glowing:1b" : "") + light(p)   /* text always glows: true colours at dusk and under shaders */ + "," + transform(p, first != null ? first : HIDDEN_POSE) + "}");
 				p.spawned = true;
 				Director.event(p.id + ".in", t, null);
 			}

@@ -15,6 +15,7 @@ A plan camera can say WHAT to film instead of WHERE the camera goes:
             ("around": "world" measures from the +x direction instead: 90 = +z.) A pair [a, b] eases from a to b
             over the shot (an orbit).
   height    camera elevation in degrees above the subjects (default 10). A pair eases too (a crane).
+  scale     {"zombie#1": 2.5}: a subject made bigger than normal (its scale attribute), so the camera leaves room.
   fov       on the camera, as usual (default 60). Narrower = flatter, more "telephoto".
   smooth    ticks of smoothing on the subjects' movement (default 6), so the camera glides instead of jittering.
 
@@ -32,8 +33,17 @@ import sys
 HEIGHTS = {"player": 1.8, "creeper": 1.7, "zombie": 1.95, "husk": 1.95, "drowned": 1.95, "skeleton": 1.99,
            "stray": 1.99, "spider": 0.9, "enderman": 2.9, "witch": 1.95, "villager": 1.95, "pillager": 1.95,
            "iron_golem": 2.7, "cat": 0.7, "wolf": 0.85, "pig": 0.9, "cow": 1.4, "sheep": 1.3, "chicken": 0.7,
-           "horse": 1.6, "experience_orb": 0.5, "item": 0.25, "slime": 1.0, "warden": 2.9, "allay": 0.6}
-WIDTHS = {"iron_golem": 0.8, "spider": 0.8, "warden": 0.6, "horse": 0.8, "experience_orb": 0.25, "item": 0.25}   # incl. swinging limbs
+           "horse": 1.6, "experience_orb": 0.5, "item": 0.25, "slime": 1.0, "warden": 2.9, "allay": 0.6,
+           "ravager": 2.2, "hoglin": 1.4, "zoglin": 1.4, "piglin": 1.95, "piglin_brute": 1.95, "zombified_piglin": 1.95,
+           "vindicator": 1.95, "evoker": 1.95, "illusioner": 1.95, "wandering_trader": 1.95, "zombie_villager": 1.95,
+           "wither_skeleton": 2.4, "wither": 3.5, "bogged": 1.99, "blaze": 1.8, "breeze": 1.77, "snow_golem": 1.9,
+           "polar_bear": 1.4, "panda": 1.25, "ghast": 4.0, "happy_ghast": 4.0, "ender_dragon": 8.0, "camel": 2.375,
+           "llama": 1.87, "donkey": 1.5, "mule": 1.6, "sniffer": 1.75, "giant": 12.0, "magma_cube": 1.0, "phantom": 0.5,
+           "guardian": 0.85, "elder_guardian": 2.0, "creaking": 2.7, "goat": 1.3, "fox": 0.7, "cave_spider": 0.5}
+WIDTHS = {"iron_golem": 0.8, "spider": 0.8, "warden": 0.6, "horse": 0.8, "experience_orb": 0.25, "item": 0.25,
+          "ravager": 1.9, "hoglin": 1.2, "zoglin": 1.2, "polar_bear": 0.95, "wither": 1.3, "ghast": 2.2, "happy_ghast": 2.2,
+          "ender_dragon": 8.0, "camel": 1.1, "sniffer": 1.2, "giant": 2.4, "panda": 0.85, "elder_guardian": 1.1,
+          "wither_skeleton": 0.6, "cow": 0.6, "llama": 0.7, "donkey": 0.8, "mule": 0.8}   # half widths, incl. swinging limbs
 SIZES = {"wide": (0.0, 1.1, 1.7), "full": (0.0, 1.1, 1.25), "medium": (0.45, 1.1, 1.15), "close": (0.72, 1.12, 1.3)}   # (bottom, top as a share of height incl. headroom, margin)
 
 
@@ -45,13 +55,15 @@ def smoothstep(u):
 class Track:
     """Positions of one subject per scene tick, stage-relative, with its height and width."""
 
-    def __init__(self, rows, cols, origin, kind):
+    def __init__(self, rows, cols, origin, kind, scale=1.0):
         ix, iy, iz = cols.index("x"), cols.index("y"), cols.index("z")
         self.byt = {r[0]: [r[ix] - origin[0], r[iy] - origin[1], r[iz] - origin[2]] for r in rows}
         self.ts = sorted(self.byt)
         base = kind.split(":")[-1].split("#")[0]
-        self.h = HEIGHTS.get(base, 1.0)
-        self.w = WIDTHS.get(base, 0.45)
+        if base not in HEIGHTS:
+            print(f'note: no size known for "{base}", using 1 block: set "scale" on the frame if it is cut off', file=sys.stderr)
+        self.h = HEIGHTS.get(base, 1.0) * scale
+        self.w = WIDTHS.get(base, 0.45) * scale
 
     def at(self, t):
         if not self.ts:
@@ -83,7 +95,8 @@ class Fixed:
         return self.p
 
 
-def tracks_for(subjects, log):
+def tracks_for(subjects, log, scales=None):
+    scales = scales or {}
     origin = log["origin"]
     out = []
     for s in subjects:
@@ -99,7 +112,7 @@ def tracks_for(subjects, log):
                 raise SystemExit(f'frame subject "{s}" isn\'t in the log: add its type to the plan\'s "watch" list '
                                  f'(logged: {", ".join(ents) or "nothing"})')
             e = ents[key]
-            out.append(Track(e["rows"], e["columns"], origin, key))
+            out.append(Track(e["rows"], e["columns"], origin, key, float(scales.get(s, scales.get(key, 1.0)))))
     return out
 
 
@@ -114,9 +127,8 @@ def player_facing_az(log, t):
     return math.degrees(math.atan2(fz, fx))
 
 
-def fit(points, az, el, fov, aspect, margin, dmin=2.0):
-    """Camera eye and look point that fit all points in a frame of this aspect (width/height) and vertical fov."""
-    c = [sum(p[i] for p in points) / len(points) for i in range(3)]
+def fit(points, c, az, el, fov, aspect, margin, dmin=2.0):
+    """How far from c, and in which direction, a camera of this aspect (width/height) and vertical fov fits all points."""
     a, e = math.radians(az), math.radians(el)
     d = [math.cos(e) * math.cos(a), math.sin(e), math.cos(e) * math.sin(a)]     # from the subjects to the camera
     f = [-d[0], -d[1], -d[2]]                                                     # view direction
@@ -133,7 +145,16 @@ def fit(points, az, el, fov, aspect, margin, dmin=2.0):
         du = sum(q[i] * u[i] for i in range(3))
         df = sum(q[i] * f[i] for i in range(3))
         need = max(need, abs(dr) * margin / th + df, abs(du) * margin / tv + df)
-    return [c[i] + d[i] * need for i in range(3)], c
+    return d, need
+
+
+def glide(xs, k):
+    """A smooth curve that never dips below xs: the largest value within k steps, then averaged over the same k steps.
+    The camera pulls back before a sudden jump instead of lurching at it, and the subject still fits."""
+    n = len(xs)
+    top = [max(xs[max(0, i - k):i + k + 1]) for i in range(n)]
+    pad = [top[0]] * k + top + [top[-1]] * k
+    return [sum(pad[i:i + 2 * k + 1]) / (2 * k + 1) for i in range(n)]
 
 
 def pair(v, default):
@@ -145,7 +166,7 @@ def pair(v, default):
 def resolve(cam, plan, log):
     fr = cam["frame"]
     subjects = fr.get("subjects") or ["player"]
-    tracks = tracks_for(subjects, log)
+    tracks = tracks_for(subjects, log, fr.get("scale"))
     lo, hi, margin = SIZES.get(fr.get("size", "full"), SIZES["full"])
     margin = float(fr.get("margin", margin))
     a0, a1 = pair(fr.get("angle"), 0)
@@ -158,22 +179,29 @@ def resolve(cam, plan, log):
     t1 = int(cam.get("to", plan.get("length", 100)))
     relative = fr.get("around", "player") == "player"
     base_az = player_facing_az(log, t0) if relative else 0.0
-    keys = []
+    shots = []
     step = 2
     ts = list(range(t0, t1, step)) + [t1]
     for t in ts:
         u = smoothstep((t - t0) / max(1, t1 - t0))
         az = base_az + a0 + (a1 - a0) * u
         el = e0 + (e1 - e0) * u
-        pts, floor = [], None
+        pts, mid, floor = [], [], None
         for tr in tracks:
             # the smoothed position steers the camera; the real one must stay in frame too (a sudden knockback)
-            for p in (tr.smooth(t, w), tr.raw(t)):
+            calm = tr.smooth(t, w)
+            mid.append([calm[0], calm[1] + (lo + hi) / 2 * tr.h, calm[2]])
+            for p in (calm, tr.raw(t)):
                 floor = p[1] if floor is None else min(floor, p[1])
                 for y in (lo, hi):
                     for dx, dz in ((tr.w, 0), (-tr.w, 0), (0, tr.w), (0, -tr.w)):
                         pts.append([p[0] + dx, p[1] + y * tr.h, p[2] + dz])
-        eye, look = fit(pts, az, el, fov, width / height, margin)
+        look = [sum(m[i] for m in mid) / len(mid) for i in range(3)]   # smoothed positions only: no jolt on a knockback
+        d, need = fit(pts, look, az, el, fov, width / height, margin)
+        shots.append((t, look, d, need, floor))
+    keys = []
+    for (t, look, d, _, floor), need in zip(shots, glide([s[3] for s in shots], max(1, w // step))):
+        eye = [look[i] + d[i] * need for i in range(3)]
         eye[1] = max(eye[1], floor + 0.4)
         keys.append({"t": t, "pos": [round(v, 3) for v in eye], "look": [round(v, 3) for v in look], "fov": round(fov, 2)})
     out = {k: v for k, v in cam.items() if k not in ("frame", "pos", "look", "keys")}

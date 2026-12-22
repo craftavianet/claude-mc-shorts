@@ -215,13 +215,12 @@ def setup(_args):
     if getattr(_args, "whisper", False) and WIN and not whisper_cli():
         whisper_windows()
     if getattr(_args, "whisper", False):   # word timings for the edit (whisper.cpp's small English model, MIT)
-        model = ROOT / "models" / "ggml-base.en.bin"
-        if model.exists():
-            say("whisper model: OK")
-        else:
-            say("whisper model: downloading ggml-base.en.bin (about 150 MB) ...")
-            download("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin", model)
-            say("whisper model: OK")
+        # .en hears English only; the edit uses the multilingual one for every other language ("lang" in edit.json)
+        for f in ("ggml-base.en.bin", "ggml-base.bin"):
+            if not (ROOT / "models" / f).exists():
+                say(f"whisper model: downloading {f} (about 150 MB) ...")
+                download(f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{f}", ROOT / "models" / f)
+        say("whisper models: OK")
     if getattr(_args, "shaders", False):
         mc = props()["minecraft_version"]
         iris_needs = set()
@@ -580,7 +579,7 @@ def release_lock():
 def gradle_cmd():
     """The project's Gradle wrapper. Windows: gradlew.bat through cmd, run in the engine folder (cwd), so a path with
     spaces never goes through cmd's quoting. macOS: ./gradlew."""
-    return ["cmd", "/c", "gradlew.bat"] if WIN else [str(ROOT / "gradlew")]
+    return ["cmd", "/c", ".\\gradlew.bat"] if WIN else [str(ROOT / "gradlew")]
 
 
 def new_group():
@@ -755,14 +754,22 @@ def preview_plan(path, d):
 def contact_sheets(gout, dest, d):
     """move the preview videos to out/<name>/preview/ and lay 8 evenly spaced frames of each side by side"""
     import re
+    # a sheet still open in a viewer (or a slow Windows delete) can leave the folder behind: that's fine, files are replaced
     shutil.rmtree(dest, ignore_errors=True)
-    dest.mkdir(parents=True)
+    for k in range(20):
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            break
+        except OSError:
+            if k == 19:
+                raise
+            time.sleep(0.25)
     for c in d.get("cameras", []):
         src = gout / f"{c['name']}.mp4"
         if not src.exists():
             continue
         mp4 = dest / src.name
-        shutil.move(str(src), mp4)
+        os.replace(src, mp4)
         info = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(mp4)], capture_output=True, text=True).stderr
         m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", info)
         dur = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0
@@ -854,25 +861,37 @@ def run(args):
                         shutil.copy2(out / f, gout / f)
                 override = out / "cameras.json"               # camera overrides go in out/<name>/cameras.json
                 cams = json.loads(override.read_text()) if override.exists() else d.get("cameras", [])
+                only = {n.strip() for n in (args.cameras or "").split(",") if n.strip()}
+                base = override if override.exists() else None
+                if only:                                     # --cameras a,b: export just these, keep the other videos
+                    unknown = only - {c["name"] for c in cams}
+                    if unknown:
+                        say(f"  no camera called {', '.join(sorted(unknown))} (there are: {', '.join(c['name'] for c in cams)})")
+                        failed.append(name)
+                        continue
+                    cams = [c for c in cams if c["name"] in only]
+                    base = ENGINE / "expanded" / f"{name}.cameras.json"
+                    base.parent.mkdir(parents=True, exist_ok=True)
+                    base.write_text(json.dumps(cams, indent=1))
                 if any("frame" in c for c in cams):           # "frame" cameras: worked out from where things really were
                     fc = subprocess.run([sys.executable, str(ROOT / "tools" / "frame_cameras.py"), str(path),
                                          str(gout / "log.json"), str(gout / "cameras.json")]
-                                        + (["--base", str(override)] if override.exists() else []),
+                                        + (["--base", str(base)] if base else []),
                                         capture_output=True, text=True)
                     say("  " + (fc.stdout.strip() or fc.stderr.strip()[-400:]))
                     if fc.returncode != 0:
                         failed.append(name)
                         continue
-                elif override.exists():
-                    shutil.copy2(override, gout / "cameras.json")
+                elif base:
+                    shutil.copy2(base, gout / "cameras.json")
                 else:
                     (gout / "cameras.json").unlink(missing_ok=True)
                 if preview and (gout / "cameras.json").exists():
                     (gout / "cameras.json").write_text(json.dumps([small(c) for c in json.loads((gout / "cameras.json").read_text())], indent=1))
-                for c in d.get("cameras", []):
+                for c in cams if only else d.get("cameras", []):
                     for folder in ((gout,) if preview else (out, gout)):   # a preview never touches the real videos
                         (folder / f"{c['name']}.mp4").unlink(missing_ok=True)
-                ok, err = run_step(path, name, "export", 600 + 180 * len(d.get("cameras", [])))
+                ok, err = run_step(path, name, "export", 600 + 180 * len(cams))
                 if not ok:
                     say(f"  export failed: {err}")
                     if "stuck" in (err or "") or "closed" in (err or ""):
@@ -886,7 +905,11 @@ def run(args):
                 # what the editor needs to find moments in the videos: the plan and the cameras as exported
                 shutil.copy2(path, out / "plan.json")
                 used = json.loads((gout / "cameras.json").read_text()) if (gout / "cameras.json").exists() else d.get("cameras", [])
-                (out / "cameras_used.json").write_text(json.dumps(used, indent=1))
+                new_names = {c["name"] for c in used}
+                keep = []
+                if only and (out / "cameras_used.json").exists():    # the cameras left alone stay listed for the editor
+                    keep = [c for c in json.loads((out / "cameras_used.json").read_text()) if c["name"] not in new_names]
+                (out / "cameras_used.json").write_text(json.dumps(keep + used, indent=1))
                 shutil.rmtree(out / "frames", ignore_errors=True)
                 subprocess.run([sys.executable, str(ROOT / "tools" / "frames.py"), str(out)], capture_output=True)
                 # every export gets the smoothness check (frozen frames, backward steps, camera lurches): out/<name>/smooth.json
@@ -896,7 +919,10 @@ def run(args):
                                         capture_output=True, text=True)
                     try:
                         res = json.loads(sm.stdout)
-                        (out / "smooth.json").write_text(json.dumps(res, indent=1))
+                        old = []
+                        if keep and (out / "smooth.json").exists():
+                            old = [r for r in json.loads((out / "smooth.json").read_text()) if Path(r["video"]).stem not in new_names]
+                        (out / "smooth.json").write_text(json.dumps(old + res, indent=1))
                         sys.path.insert(0, str(ROOT / "tools"))
                         import check_smooth
                         for r in res:
@@ -943,6 +969,7 @@ def main():
     r.add_argument("--retakes", type=int, default=3)
     r.add_argument("--keep-open", action="store_true")
     r.add_argument("--wait-lock", type=int, default=0)
+    r.add_argument("--cameras", help="only these cameras (names, comma separated); the other videos stay")
     r.add_argument("--out", help="where results go (default: out/ in this project)")
     a = ap.parse_args()
     rc = {"setup": setup, "doctor": doctor, "start": start, "stop": stop, "status": status, "run": run}[a.cmd](a)

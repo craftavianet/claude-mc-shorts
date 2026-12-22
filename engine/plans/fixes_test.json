@@ -1,0 +1,120 @@
+{
+ "name": "fixes_test",
+ "length": 100,
+ "player": {
+  "pos": [
+   0,
+   0,
+   -2
+  ],
+  "face": [
+   0,
+   0,
+   1
+  ]
+ },
+ "setup": [
+  "gamerule mob_griefing false",
+  "item replace entity @p weapon.mainhand with water_bucket",
+  "summon ravager ~5 ~ ~3 {NoAI:1b}",
+  "setblock ~-3 ~ ~3 stone",
+  "setblock ~-5 ~ ~3 gold_block"
+ ],
+ "watch": [
+  "ravager"
+ ],
+ "props": [
+  {
+   "id": "label",
+   "text": "TEST YAZI 123",
+   "color": "yellow",
+   "bold": true,
+   "at": [
+    0,
+    3,
+    3
+   ],
+   "size": 0.6,
+   "yaw": 180,
+   "in": {
+    "t": 5,
+    "anim": "pop"
+   }
+  },
+  {
+   "id": "drop",
+   "block": "gold_block",
+   "at": [
+    -3,
+    0,
+    3
+   ],
+   "in": {
+    "t": 20,
+    "anim": "drop",
+    "ticks": 30
+   }
+  },
+  {
+   "id": "align",
+   "block": "diamond_block",
+   "at": [
+    -5,
+    1,
+    3
+   ],
+   "in": {
+    "t": 5,
+    "anim": "none"
+   }
+  }
+ ],
+ "actions": [
+  {
+   "t": 30,
+   "do": "use",
+   "id": "pour",
+   "at": [
+    0,
+    -1,
+    1
+   ]
+  }
+ ],
+ "events": [
+  {
+   "t": 60,
+   "cmd": "tp @e[type=ravager,limit=1] ~8 ~ ~3"
+  }
+ ],
+ "cameras": [
+  {
+   "name": "front",
+   "pos": [
+    -1,
+    3,
+    -9
+   ],
+   "look": [
+    -1,
+    1.2,
+    3
+   ],
+   "fov": 66
+  },
+  {
+   "name": "rav",
+   "from": 0,
+   "to": 90,
+   "frame": {
+    "subjects": [
+     "ravager"
+    ],
+    "size": "full",
+    "angle": 40,
+    "height": 12
+   },
+   "fps": 120
+  }
+ ]
+}

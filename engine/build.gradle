@@ -12,7 +12,8 @@ loom {
 			runDir = 'run'
 			// the offline player's default skin depends on the name: scene.py picks one with the right arm model (wide/slim)
 			programArgs '--username', (project.findProperty('username') ?: 'Actor')
-			vmArg '-Xmx4G'
+			// memory: SCENE_XMX=6G on a PC with less RAM
+			vmArg "-Xmx${System.getenv('SCENE_XMX') ?: '12G'}"
 			// marks this project's game process, so tools/scene.py can find and stop it
 			vmArg "-Dscene.home=${projectDir.absolutePath}"
 			// ./gradlew runClient -Pplan=plans/clip02.json [-Pmode=record|export] [-Pout=out/clip02]

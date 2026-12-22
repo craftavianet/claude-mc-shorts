@@ -164,7 +164,19 @@ final class Actor {
 					double[] b = world(Plan.vec(o.get("at")));
 					BlockPos bp = BlockPos.containing(b[0], b[1], b[2]);
 					var hit = new BlockHitResult(new Vec3(bp.getX() + 0.5, bp.getY() + 1.0, bp.getZ() + 0.5), Direction.UP, bp, false);
-					mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
+					var done = mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
+					// like the real game: when the block doesn't take the click (buckets, food, pearls), the item itself is
+					// used. A bucket looks along the player's eyes, so aim exactly at the block for that one call.
+					if (!done.consumesAction()) {
+						Vec3 eye = mc.player.getEyePosition(), to = hit.getLocation();
+						double dx = to.x - eye.x, dy = to.y - eye.y, dz = to.z - eye.z;
+						float y0 = mc.player.getYRot(), x0 = mc.player.getXRot();
+						mc.player.setYRot((float) Math.toDegrees(Math.atan2(-dx, dz)));
+						mc.player.setXRot((float) -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz))));
+						mc.gameMode.useItem(mc.player, InteractionHand.MAIN_HAND);
+						mc.player.setYRot(y0);
+						mc.player.setXRot(x0);
+					}
 				} else {
 					mc.gameMode.useItem(mc.player, InteractionHand.MAIN_HAND);
 				}

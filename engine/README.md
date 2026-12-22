@@ -151,7 +151,7 @@ second, counted on the server from t = 0.
   "cameras": [                      // fixed cameras for the export step
     {"name": "side", "pos": [13, 1.4, -4], "look": [0, 0.9, -4], "fov": 60}
   ],
-  "export": {"width": 1080, "height": 1920, "fps": 30}   // default: vertical Short
+  "export": {"width": 1080, "height": 1920, "fps": 60}   // default: vertical Short
 }
 ```
 (The `//` comments are for this README only; real plan files are plain JSON.)
@@ -177,7 +177,7 @@ item waits until that event first happens. Event names you can wait for:
 | `sprint` | same as walk | sprints while more than 2 blocks out |
 | `stop` | | stops walking |
 | `look` | `at` (point) or `entity` (type, nearest; keeps tracking it) or `yaw`/`pitch`; `speed` (spring stiffness, default 8; 5 = slow, 14 = snappy) | stays until the next `look` or a `walk` with `look: "path"` |
-| `jump` | | jumps at the next tick on the ground *(experimental: not filmed yet, check its frames)* |
+| `jump` | | jumps at the next tick on the ground Buckets work too: aim them at the block with `at` |
 | `sneak` | `on` (default true) | *(experimental: not filmed yet, check its frames)* |
 | `attack` | `entity` (type, default creeper), `range` (default 4.5) | turns to the nearest one and hits it; logs `<id>.miss` if nothing is in range *(experimental: not filmed yet, check its frames)* |
 | `use` | `at` (block, optional) | right-click with the held item, on that block's top face if `at` is given. Give items with setup commands (`item replace entity @p weapon.mainhand with flint_and_steel`) *(experimental: not filmed yet, check its frames)* |
@@ -344,7 +344,7 @@ Drawn with item displays (Flashback doesn't render block displays), animated eve
 | `idle` | `bob`, `spin` or `bob spin` |
 | `out` | when and how it leaves: `pop`, `drop`, `none` |
 | `becomes` | when it lands, the real block is placed there; with `"blend": "melt"` (default) the prop sinks into it instead of swapping in one frame |
-| `glint`, `glow`, `bright`, `sound` | enchant shimmer, outline glow, full brightness (glowing things), a sound when it lands |
+| `glint`, `glow`, `bright`, `sound` | enchant shimmer, outline glow, full brightness (glowing things; a dropping prop is lit like open air by itself, `"bright": false` turns that off), a sound when it lands |
 | `components` | extra item components, as in a `/give` command: `{"minecraft:profile": {"texture": "sceneengine:entity/die"}}` on a `player_head` gives the die |
 | `rich`, `background` | for text: a full text component (e.g. several coloured lines, `["", {"text": "Title", "color": "aqua"}, {"text": "\nline", "color": "gray"}]`) and a background colour `"#F0100010"` (ARGB): an item tooltip |
 Each prop logs `<id>.in`, `<id>.landed`, `<id>.out`, `<id>.gone`, so other events and cameras can follow it.

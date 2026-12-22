@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The editor: voice + recorded scenes -> a finished vertical Short (1080x1920, 30 fps, -14 LUFS).
+"""The editor: voice + recorded scenes -> a finished vertical Short (1080x1920, 60 fps, -14 LUFS; EDIT_FPS=30 for 30).
 
   python3 tools/edit.py edit.json            -> the Short, plus <out>_cuts.png (a frame at every cut, to check)
 
@@ -21,7 +21,10 @@ edit.json:
   ],
   "captions": {"style": "minecraft", "keywords": {"creeper": "g", "boom": "r"}, "y": 1150, "max_words": 3},
   "sounds": [{"at": "level ten", "sound": "levelup", "vol": 0.8}, {"at": 12.4, "sound": "pop"}],
-  "game_audio_db": -14
+  "game_audio_db": -14,
+  "lang": "tr",                               // language of the voice: capitals (i -> İ) and whisper; default tr, "en" for English
+  "music": {"file": "track.mp3", "vol": 0.16},// optional: looped under the voice, ducks while someone speaks, fades out
+  "banner": {"text": "play.example.net", "color": "y", "size": 6, "y": 110}   // optional: one line on screen the whole time; or "image": "x.png"
 }
 Shot fields:
   at      where it starts: 0, a phrase from the script ("the fuse starts"; add "#2" for its second time), or seconds
@@ -29,7 +32,8 @@ Shot fields:
   start   what the first frame shows: a scene tick, a logged event ("big_orb", "creeper#1.swell_start"), plus or
           minus seconds ("big_orb-0.3"), or "<column>@<event>" = the first tick after the event where that log
           column changes ("xpLevel@big_orb": the moment the level number changes)
-  speed   0.5 = half-speed slow motion (export that camera at 60 fps)
+  speed   0.5 = half-speed slow motion: export that camera at "fps": 120 (60 / speed). With fewer frames the missing
+          ones are blended in, which is smooth but softer
   band    "<scene>/<pov camera>": the real HUD (hearts, XP bar, hotbar) from a first-person export, doubled in size
           along the bottom, at the same moment
   whip    a fast blurred whip into this shot, with a whoosh (use at a new place or section, about 3 per Short)
@@ -61,15 +65,58 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-W, H, FPS = 1080, 1920, 30
+W, H, FPS = 1080, 1920, int(os.environ.get("EDIT_FPS", "60"))
 CUT_LEAD = 0.08        # a cut lands just before its word
 CAP_LEAD = 0.15        # captions lead their first word a little (exactly on the onset they read as late)
 COL = {"w": (255, 255, 255), "y": (255, 222, 40), "a": (64, 230, 240), "r": (255, 72, 72), "g": (90, 230, 90),
        "p": (200, 110, 255), "o": (255, 160, 40)}
 
 
+FFMPEG = ["ffmpeg", "-v", "error", "-y", "-filter_threads", "4", "-filter_complex_threads", "8"]
+MAIN_DECODER = ["-threads:v", "4"]
+NVENC = ["-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "15", "-b:v", "0"]
+X264 = ["-c:v", "libx264", "-crf", "16", "-preset", "fast", "-threads:v", "12"]
+
+
 def run(cmd):
     subprocess.run(cmd, check=True)
+
+
+def encode_batch(jobs, encoder, cwd=None):
+    """Use one encoder for all shots in a concat, even if the GPU becomes unavailable."""
+    for inputs, output in jobs:
+        cmd = [*FFMPEG, *inputs, *encoder, "-pix_fmt", "yuv420p", *output]
+        result = subprocess.run(cmd, cwd=cwd, stderr=subprocess.PIPE)
+        if result.returncode:
+            error = result.stderr.decode(errors="replace")
+            if encoder == NVENC and re.search(r"nvenc|nvcuda|libcuda|cuda_error", error, re.I):
+                print(f"{error.strip()}\nNVENC unavailable, retrying with limited CPU encoding.", file=sys.stderr)
+                return encode_batch(jobs, X264, cwd)
+            print(error, file=sys.stderr)
+            result.check_returncode()
+    return encoder
+
+
+def composite(joined, layers, tmp, encoder):
+    """Stack effects in their original order and encode the complete video only once."""
+    if not layers:
+        return joined
+    inputs = [*MAIN_DECODER, "-i", str(joined)]
+    filters = []
+    last = "0:v"
+    for i, (path, offset, options) in enumerate(layers, 1):
+        if offset is not None:
+            inputs += ["-itsoffset", f"{offset:.3f}"]
+        # Limit per-layer decoder buffers. Short relative names keep Windows commands small.
+        inputs += ["-threads:v", "1", "-i", str(path.relative_to(tmp))]
+        filters.append(f"[{last}][{i}:v]overlay={options}[v{i}]")
+        last = f"v{i}"
+    graph = Path(tmp) / "layers.txt"
+    graph.write_text(";".join(filters), encoding="utf-8")
+    inputs += ["-/filter_complex", str(graph), "-map", f"[{last}]", "-map", "0:a?"]
+    out = Path(tmp) / "composite.mp4"
+    encode_batch([(inputs, ["-c:a", "copy", str(out)])], encoder, cwd=tmp)
+    return out
 
 
 def dur(f):
@@ -77,7 +124,22 @@ def dur(f):
 
 
 def norm(s):
-    return re.sub(r"[^a-z0-9]", "", s.lower())
+    # Turkish-aware: keep letters like ç ğ ı ö ş ü (the original kept only a-z)
+    s = s.replace("İ", "i").replace("I", "ı").lower()
+    return re.sub(r"[^\w]|_", "", s)
+
+
+LANG = os.environ.get("EDIT_LANG")
+
+
+def lang():
+    return LANG or "tr"
+
+
+def tr_upper(s):
+    if lang() != "tr":
+        return s.upper()
+    return s.replace("i", "İ").replace("ı", "I").upper()
 
 
 # ------------------------------------------------------------------ game assets (from the user's own game, never shipped)
@@ -118,6 +180,43 @@ def game_sound(name, tmp):
     return None
 
 
+_FONT = None
+
+
+def font_glyph(ch):
+    """A glyph from the game's own bitmap font providers (ascii, accented, nonlatin_european), so Turkish letters
+    draw too. Returns (RGBA image cropped to its width, y offset from the ascii top line)."""
+    global _FONT
+    from PIL import Image
+    import io
+    if _FONT is None:
+        _FONT = {}
+        with zipfile.ZipFile(game_jar()) as z:
+            provs = json.loads(z.read("assets/minecraft/font/include/default.json"))["providers"]
+            for p in provs:
+                if p.get("type") != "bitmap":
+                    continue
+                f = p["file"].split(":", 1)[-1]
+                img = Image.open(io.BytesIO(z.read("assets/minecraft/textures/" + f))).convert("RGBA")
+                rows = p["chars"]
+                cw, chh = img.width // len(rows[0]), img.height // len(rows)
+                h, asc = p.get("height", 8), p["ascent"]
+                for r, row in enumerate(rows):
+                    for c, cc in enumerate(row):
+                        if cc in _FONT or cc == "\u0000":
+                            continue
+                        _FONT[cc] = (img, (c * cw, r * chh, c * cw + cw, r * chh + chh), h, asc)
+    if ch not in _FONT:
+        ch = "?"
+    img, box, h, asc = _FONT[ch]
+    g = img.crop(box)
+    if g.height != h:
+        g = g.resize((max(1, round(g.width * h / g.height)), h), Image.NEAREST)
+    cols = [i for i in range(g.width) if any(g.getpixel((i, j))[3] > 0 for j in range(g.height))]
+    g = g.crop((0, 0, (max(cols) + 1) if cols else 3, g.height))
+    return g, 7 - asc
+
+
 def font_sheet():
     jar = game_jar()
     if not jar:
@@ -130,7 +229,8 @@ def font_sheet():
 
 # ------------------------------------------------------------------ word timings
 def whisper_words(voice, tmp):
-    model = Path(os.environ.get("SCENE_WHISPER_MODEL", ROOT / "models" / "ggml-base.en.bin"))
+    # the .en model only hears English; any other language needs the multilingual one
+    model = Path(os.environ.get("SCENE_WHISPER_MODEL", ROOT / "models" / ("ggml-base.en.bin" if lang() == "en" else "ggml-base.bin")))
     cli = shutil.which("whisper-cli") or next((str(p) for p in [ROOT / "whisper" / "Release" / "whisper-cli.exe"] if p.exists()), None)
     if not model.exists() or not cli:
         if os.name == "nt":   # Windows: setup --whisper fetches whisper.cpp's Windows build into whisper/
@@ -139,7 +239,7 @@ def whisper_words(voice, tmp):
                  "`python3 tools/scene.py setup --whisper`")
     w16, base = Path(tmp) / "a16.wav", Path(tmp) / "wh"
     run(["ffmpeg", "-v", "error", "-y", "-i", str(voice), "-ar", "16000", "-ac", "1", str(w16)])
-    subprocess.run([cli, "-m", str(model), "-f", str(w16), "-ml", "1", "-oj", "-of", str(base), "-l", "en", "-np"],
+    subprocess.run([cli, "-m", str(model), "-f", str(w16), "-ml", "1", "-oj", "-of", str(base), "-l", lang(), "-np"],
                    capture_output=True, check=True)
     out = []
     for s in json.load(open(str(base) + ".json"))["transcription"]:
@@ -255,27 +355,27 @@ def find_plan(name):
 def mc_caption(sheet, words, scale):
     from PIL import Image, ImageFilter
 
+    TOP = 3                                   # room above the ascii line for accents (İ Ğ Ş Ç Ö Ü)
+
     def glyph(ch):
-        o = ord(ch) if ord(ch) < 256 else ord("?")
-        x, y = (o % 16) * 8, (o // 16) * 8
-        g = sheet.crop((x, y, x + 8, y + 8))
-        cols = [i for i in range(8) if any(g.getpixel((i, j))[3] > 0 for j in range(8))]
-        return g.crop((0, 0, (max(cols) + 1) if cols else 3, 8))
+        g, oy = font_glyph(ch)
+        return g, oy + TOP
     gs = []
     for i, (w, c) in enumerate(words):
         if i:
             gs.append((None, None))
         for ch in w:
             gs.append((glyph(ch), COL.get(c, COL["w"])))
-    img = Image.new("RGBA", (sum((g.width + 1) if g else 4 for g, _ in gs) + 1, 9))
+    img = Image.new("RGBA", (sum((g[0].width + 1) if g else 4 for g, _ in gs) + 1, 9 + TOP + 2))
     for layer in (0, 1):                     # the game's own drop shadow, then the letters
         x = 0
         for g, c in gs:
             if g is None:
                 x += 4
                 continue
+            g, oy = g
             col = tuple(v // 4 for v in c) if layer == 0 else c
-            img.paste(Image.new("RGBA", g.size, (*col, 255)), (x + 1 - layer, 1 - layer), g)
+            img.paste(Image.new("RGBA", g.size, (*col, 255)), (x + 1 - layer, oy + 1 - layer), g)
             x += g.width + 1
     out = img.resize((img.width * scale, img.height * scale), Image.NEAREST)
     soft = 3
@@ -304,13 +404,24 @@ def plain_caption(words, font_size=78):
 
 
 # ------------------------------------------------------------------ graphics
-def pixel_burst(folder, frames=10):
+def write_overlay(mov, frames):
+    """Stream RGBA frames into a lossless alpha movie, without a PNG round trip."""
+    cmd = [*FFMPEG, "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", f"{W}x{H}",
+           "-framerate", str(FPS), "-i", "pipe:0", "-c:v", "qtrle", "-pix_fmt", "argb", str(mov)]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+        for frame in frames:
+            proc.stdin.write(frame.tobytes())
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+    return mov
+
+
+def burst_frames(frames=10):
     """A white blocky burst (big square pixels flying out from the middle and fading) as a see-through video, laid
     over a cut: the punchy reveal the best Minecraft explainers use."""
     import math
     import random
     from PIL import Image
-    folder.mkdir(parents=True, exist_ok=True)
     rnd, B = random.Random(1), 60
     cx, cy = W / 2, H / 2
     cells = [(x, y) for x in range(0, W, B) for y in range(0, H, B)]
@@ -320,17 +431,11 @@ def pixel_burst(folder, frames=10):
         r_out, alpha = 160 + 1100 * u ** 0.7, int(255 * (1 - u) ** 0.9)
         r_in = r_out * (0.1 + 0.8 * u)
         im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        px = im.load()
         for (x, y) in cells:
             d = math.hypot(x + B / 2 - cx, y + B / 2 - cy)
             if r_in <= d <= r_out and keep[(x, y)] < 0.9 - 0.5 * u:
-                for yy in range(y, min(H, y + B)):
-                    for xx in range(x, min(W, x + B)):
-                        px[xx, yy] = (255, 255, 255, alpha)
-        im.save(folder / f"b{f:02d}.png")
-    mov = folder / "burst.mov"
-    run(["ffmpeg", "-v", "error", "-y", "-framerate", str(FPS), "-i", str(folder / "b%02d.png"), "-c:v", "png", str(mov)])
-    return mov
+                im.paste((255, 255, 255, alpha), (x, y, min(W, x + B), min(H, y + B)))
+        yield im
 
 
 def ease_out_back(u, k=1.9):
@@ -375,18 +480,27 @@ def pointer():
     return im
 
 
-def render_graphic(g, sheet, length, folder):
-    """Draws a graphic frame by frame (30 fps, transparent) and returns a .mov with alpha."""
+def graphic_frames(g, sheet, length):
+    """Yield transparent frames at the configured edit frame rate."""
     from PIL import Image
-    folder.mkdir(parents=True, exist_ok=True)
     kind = g.get("kind", "text")
     n = max(1, int(round(length * FPS)))
+    if kind == "text":
+        img = mc_caption(sheet, [(str(g["text"]), g.get("color", "y"))], int(g.get("size", 12)))
+    elif kind == "chat":
+        t = mc_caption(sheet, [(str(g["text"]), "w")], 5)
+        bar = Image.new("RGBA", (max(t.width + 20, 640), t.height + 6), (0, 0, 0, 128))
+        bar.alpha_composite(t, (10, 3))
+        fr = Image.new("RGBA", (W, H))
+        fr.alpha_composite(bar, (20, g.get("y", 1000)))
+        for _ in range(n):
+            yield fr
+        return
     for f in range(n):
         u = f / FPS
-        fr = Image.new("RGBA", (W, H))
+        if kind not in ("iris", "flash"):
+            fr = Image.new("RGBA", (W, H))
         if kind == "text":            # big text that pops in with an overshoot and pops out at the end
-            scale = int(g.get("size", 12))
-            img = mc_caption(sheet, [(str(g["text"]), g.get("color", "y"))], scale)
             k = ease_out_back(u / 0.22) if u < 0.22 else (max(0.0, 1 - (u - (length - 0.15)) / 0.15) if u > length - 0.15 else 1.0)
             if k > 0.02:
                 im = img.resize((max(1, int(img.width * k)), max(1, int(img.height * k))), Image.NEAREST)
@@ -422,15 +536,7 @@ def render_graphic(g, sheet, length, folder):
         elif kind == "flash":         # a white flash on an impact, fading out
             a = int(255 * max(0.0, 1 - u / max(0.05, length)) * g.get("strength", 0.85))
             fr = Image.new("RGBA", (W, H), (255, 255, 255, a))
-        elif kind == "chat":          # a chat line, bottom left, the way the game shows it
-            t = mc_caption(sheet, [(str(g["text"]), "w")], 5)
-            bar = Image.new("RGBA", (max(t.width + 20, 640), t.height + 6), (0, 0, 0, 128))
-            bar.alpha_composite(t, (10, 3))
-            fr.alpha_composite(bar, (20, g.get("y", 1000)))
-        fr.save(folder / f"{f:04d}.png")
-    mov = folder.with_suffix(".mov")
-    run(["ffmpeg", "-v", "error", "-y", "-framerate", str(FPS), "-i", str(folder / "%04d.png"), "-c:v", "qtrle", "-pix_fmt", "argb", str(mov)])
-    return mov
+        yield fr
 
 
 # ------------------------------------------------------------------ main
@@ -450,8 +556,24 @@ def main():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def retime(src, speed):
+    """The filter that brings a (slowed) clip to the edit's frame rate. Slow motion with too few recorded frames would
+    repeat every other one, which reads as stutter: blend the in-between frames instead."""
+    if speed >= 1:
+        return f"fps={FPS}"
+    info = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(src)], capture_output=True, text=True, encoding="utf-8", errors="replace").stderr
+    m = re.search(r"([\d.]+) fps", info)
+    rate = float(m[1]) if m else 60.0
+    if rate * speed >= FPS - 0.5:
+        return f"fps={FPS}"
+    print(f'note: {Path(src).stem} has {rate:g} fps; at speed {speed:g} the missing frames are blended. Export it at "fps": {round(FPS / speed)} for a sharp slow motion')
+    return f"framerate=fps={FPS}:interp_start=0:interp_end=255:scene=100"
+
+
 def build(cfg, here, voice, out, scenes_dir, tmp):
     from PIL import Image
+    global LANG
+    LANG = LANG or cfg.get("lang")
     # words
     if cfg.get("words") and (here / cfg["words"]).exists():
         words = json.load(open(here / cfg["words"]))
@@ -481,7 +603,7 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
             scenes[name] = Scene(f)
         return scenes[name]
 
-    parts = []
+    parts, jobs = [], []
     for k, s in enumerate(shots):
         d = (shots[k + 1]["t"] if k + 1 < len(shots) else total) - s["t"]
         sc_name, cam = s["src"].split("/", 1)
@@ -492,8 +614,8 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
         speed = float(s.get("speed", 1.0))
         ss = max(0.0, sc.seconds(cam, s.get("start", 0)))
         pov = sc.cams.get(cam, {}).get("pov", False)
-        ins = ["-ss", f"{ss:.3f}", "-t", f"{d * speed + 0.2:.3f}", "-i", str(src)]
-        top = ("crop=1080:1920:270:960," if pov and sc.cams.get(cam, {}).get("width") == 1620 else "") + f"scale={W}:{H},setsar=1,setpts=(PTS-STARTPTS)/{speed},fps={FPS}"
+        ins = ["-ss", f"{ss:.3f}", "-t", f"{d * speed + 0.2:.3f}", *MAIN_DECODER, "-i", str(src)]
+        top = ("crop=1080:1920:270:960," if pov and sc.cams.get(cam, {}).get("width") == 1620 else "") + f"scale={W}:{H},setsar=1,setpts=(PTS-STARTPTS)/{speed},{retime(src, speed)}"
         if s.get("whip"):        # the incoming half of the whip: 2 frames of heavy motion blur on the game picture
             top += ",gblur=sigma=55:sigmaV=1.5:enable='lt(t,0.067)'"
         if k + 1 < len(shots) and shots[k + 1].get("whip"):
@@ -505,16 +627,16 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
             ssc_name, scam = sp["src"].split("/", 1)
             ssc = scene(ssc_name)
             sss = max(0.0, ssc.seconds(scam, sp.get("start", s.get("start", 0))))
-            ins += ["-ss", f"{sss:.3f}", "-t", f"{d * speed + 0.2:.3f}", "-i", str(ssc.dir / f"{scam}.mp4")]
+            ins += ["-ss", f"{sss:.3f}", "-t", f"{d * speed + 0.2:.3f}", *MAIN_DECODER, "-i", str(ssc.dir / f"{scam}.mp4")]
             ni = len([x for x in ins if x == "-i"]) - 1
-            fc += (f";[top]crop=540:1920:270:0[ta];[{ni}:v]scale={W}:{H},setsar=1,setpts=(PTS-STARTPTS)/{speed},fps={FPS},crop=540:1920:270:0[tb]"
+            fc += (f";[top]crop=540:1920:270:0[ta];[{ni}:v]scale={W}:{H},setsar=1,setpts=(PTS-STARTPTS)/{speed},{retime(ssc.dir / f'{scam}.mp4', speed)},crop=540:1920:270:0[tb]"
                    f";[ta][tb]hstack=2,drawbox=x=538:y=0:w=4:h=1920:color=white@0.9:t=fill[split]")
             last = "split"
         if s.get("band"):
             bsc_name, bcam = s["band"].split("/", 1)
             bsc = scene(bsc_name)
             bss = max(0.0, bsc.seconds(bcam, s.get("start", 0)))
-            ins += ["-ss", f"{bss:.3f}", "-t", f"{d * speed + 0.2:.3f}", "-i", str(bsc.dir / f"{bcam}.mp4")]
+            ins += ["-ss", f"{bss:.3f}", "-t", f"{d * speed + 0.2:.3f}", "-threads:v", "2", "-i", str(bsc.dir / f"{bcam}.mp4")]
             # the real HUD from a 1620x2880 first-person export (HUD at 5x): hearts, XP bar and level, hotbar; doubled
             bi = len([x for x in ins if x == "-i"]) - 1
             fc += (f";[{bi}:v]crop=540:210:330:2670,scale=1080:420:flags=neighbor,setpts=(PTS-STARTPTS)/{speed}[band]"
@@ -534,25 +656,23 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
             post.append(s["grade"])
         fc += f";[{last}]{','.join(post)}[vo];[0:a]atempo={max(0.5, speed)},aresample=48000,apad[ao]"
         p = Path(tmp) / f"s{k:02d}.mp4"
-        run(["ffmpeg", "-v", "error", "-y", *ins, "-filter_complex", fc, "-map", "[vo]", "-map", "[ao]", "-t", f"{d:.3f}",
-             "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "48000", "-ac", "2", str(p)])
+        jobs.append(([*ins, "-filter_complex", fc, "-map", "[vo]", "-map", "[ao]", "-t", f"{d:.3f}"],
+                     ["-c:a", "aac", "-ar", "48000", "-ac", "2", str(p)]))
         parts.append(p)
         print(f"shot {k + 1}: {s['t']:6.2f}-{s['t'] + d:6.2f} s  {s['src']} from {ss:.2f} s"
               + (f" + HUD {s['band']}" if s.get('band') else "") + (" whip" if s.get('whip') else "") + (f" x{speed}" if speed != 1 else ""))
+    encoder = encode_batch(jobs, NVENC)
     lst = Path(tmp) / "list.txt"
     # forward slashes (ffmpeg takes them on Windows too) and ' escaped, so any folder name works in the list
     lst.write_text("".join("file '" + p.as_posix().replace("'", "'\\''") + "'\n" for p in parts), encoding="utf-8")
     joined = Path(tmp) / "joined.mp4"
     run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(joined)])
+    layers = []
     bursts = [s["t"] for s in shots if s.get("burst")]
     if bursts:   # white pixel bursts over those cuts (drawn once, laid over each)
-        bmov = pixel_burst(Path(tmp) / "burst")
-        for bi, bt in enumerate(bursts):
-            o = Path(tmp) / f"burst{bi}.mp4"
-            run(["ffmpeg", "-v", "error", "-y", "-i", str(joined), "-itsoffset", f"{max(0.0, bt - 2 / FPS):.3f}", "-i", str(bmov),
-                 "-filter_complex", "[0:v][1:v]overlay=0:0:eof_action=pass[v]", "-map", "[v]", "-map", "0:a?", "-c:v", "libx264",
-                 "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "copy", str(o)])
-            joined = o
+        bmov = write_overlay(Path(tmp) / "burst.mov", burst_frames())
+        for bt in bursts:
+            layers.append((bmov, max(0.0, bt - 2 / FPS), "0:0:eof_action=pass"))
 
     # captions
     cc = cfg.get("captions", {})
@@ -567,11 +687,10 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
         if w["w"][-1] in ".,:;?!" or len(cur) == maxw or i == len(words) - 1:
             chunks.append(cur)
             cur = []
-    ovl = []
     for ci, ch in enumerate(chunks):
         t0 = 0.0 if ci == 0 else max(0.0, words[ch[0]]["t0"] - CAP_LEAD)
         t1 = words[chunks[ci + 1][0]]["t0"] - CAP_LEAD if ci + 1 < len(chunks) else min(total, words[ch[-1]]["t1"] + 0.6)
-        ws = [(re.sub(r"[.,:;?!\"]+$", "", re.sub(r"^[\"']+", "", words[i]["w"])).upper(), keys.get(norm(words[i]["w"]), "w")) for i in ch]
+        ws = [(tr_upper(re.sub(r"[.,:;?!\"]+$", "", re.sub(r"^[\"']+", "", words[i]["w"]))), keys.get(norm(words[i]["w"]), "w")) for i in ch]
         if style == "minecraft":
             im = mc_caption(sheet, ws, 7)
             if im.width > 1000:
@@ -580,19 +699,22 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
             im = plain_caption(ws)
         p = Path(tmp) / f"c{ci:03d}.png"
         im.save(p)
-        ovl.append((t0, t1, p))
-    cur_v = joined
-    for b0 in range(0, len(ovl), 25):
-        batch = ovl[b0:b0 + 25]
-        ins, fl, last = ["-i", str(cur_v)], [], "0:v"
-        for k, (t0, t1, p) in enumerate(batch):
-            ins += ["-i", str(p)]
-            fl.append(f"[{last}][{k + 1}:v]overlay=x=(W-w)/2:y={ycap}:enable='between(t,{t0:.3f},{t1:.3f})'[v{k}]")
-            last = f"v{k}"
-        o = Path(tmp) / f"ov{b0}.mp4"
-        run(["ffmpeg", "-v", "error", "-y", *ins, "-filter_complex", ";".join(fl), "-map", f"[{last}]", "-map", "0:a?",
-             "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "copy", str(o)])
-        cur_v = o
+        layers.append((p, None, f"x=(W-w)/2:y={ycap}:enable='between(t,{t0:.3f},{t1:.3f})'"))
+
+    ban = cfg.get("banner")
+    if ban:   # one line on screen from the first frame to the last (a server address, a channel name)
+        if ban.get("image"):
+            p = here / ban["image"]
+        else:
+            im = mc_caption(sheet or font_sheet(), [(str(ban["text"]), ban.get("color", "y"))], int(ban.get("size", 6)))
+            p = Path(tmp) / "banner.png"
+            im.save(p)
+        if not p.exists():
+            sys.exit(f"banner image not found: {p}")
+        q = Path(tmp) / "banner_in.png"
+        if p != q:
+            shutil.copy(p, q)
+        layers.append((q, None, f"x=(W-w)/2:y={int(ban.get('y', 110))}"))
 
     # graphics: big pop-in text, the death screen, chat lines (drawn in the game's own font)
     gfx = cfg.get("graphics", [])
@@ -617,17 +739,15 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
                 t1 = float(g["until"]) if isinstance(g["until"], (int, float)) else phrase_time(words, g["until"]) - CUT_LEAD
             else:
                 t1 = t0 + float(g.get("dur", 2.0))
-            mov = render_graphic(g, sheet, t1 - t0, Path(tmp) / f"g{gi}")
-            o = Path(tmp) / f"gv{gi}.mp4"
-            run(["ffmpeg", "-v", "error", "-y", "-i", str(cur_v), "-itsoffset", f"{t0:.3f}", "-i", str(mov), "-filter_complex",
-                 "[0:v][1:v]overlay=0:0:eof_action=pass[v]", "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-crf", "16", "-preset", "fast",
-                 "-pix_fmt", "yuv420p", "-c:a", "copy", str(o)])
-            cur_v = o
+            mov = write_overlay(Path(tmp) / f"g{gi}.mov", graphic_frames(g, sheet, t1 - t0))
+            layers.append((mov, t0, "0:0:eof_action=pass"))
             if g.get("kind") == "death_screen" and g.get("click", True):
                 cfg.setdefault("sounds", []).append({"at": t0 + 0.58, "sound": "click", "vol": 0.9})
             if g.get("kind") in ("iris", "flash", "death_screen"):   # whole-picture effects: the smoothness check skips them
                 fx_windows.append([round(t0, 3), round(t1, 3), g["kind"]])
             print(f"graphic {gi + 1}: {g.get('kind', 'text')} {t0:.2f}-{t1:.2f} s")
+
+    cur_v = composite(joined, layers, tmp, encoder)
 
     # sound: game audio under the voice, whooshes on whips, placed sounds, then loudness
     fx = []
@@ -663,16 +783,30 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
     ins = ["-i", str(cur_v), "-i", str(voice)] + sum((["-i", str(p)] for p in fx), [])
     n = 2 + len(fx)
     fl = [f"[0:a]aresample=48000:async=1:first_pts=0,volume={gdb}dB[g]", "[1:a]aresample=48000[vo]"] + [f"[{i}:a]anull[x{i}]" for i in range(2, n)]
-    fl.append("[g][vo]" + "".join(f"[x{i}]" for i in range(2, n)) + f"amix=inputs={n}:normalize=0,asetpts=N/SR/TB,apad=whole_dur={total:.3f},"
+    mus = cfg.get("music")
+    bed = ""
+    if mus:   # looped, quiet, ducked by the voice, faded out at the end
+        mf = here / mus["file"]
+        if not mf.exists():
+            sys.exit(f"music file not found: {mf}")
+        ins += ["-stream_loop", "-1", "-i", str(mf)]
+        fl[1] = "[1:a]aresample=48000,asplit=2[vo][key0]"
+        fl.append(f"[key0]apad=whole_dur={total:.3f}[key]")   # the duck ends with its key: keep it going to the end
+        fl.append(f"[{n}:a]aresample=48000,volume={float(mus.get('vol', 0.16))},atrim=0:{total:.3f},asetpts=PTS-STARTPTS[m0]")
+        fl.append("[m0][key]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=300[m1]")
+        fl.append(f"[m1]afade=t=out:st={max(0.0, total - 1.2):.3f}:d=1.2[mus]")
+        bed = "[mus]"
+        n += 1
+    fl.append("[g][vo]" + "".join(f"[x{i}]" for i in range(2, 2 + len(fx))) + bed + f"amix=inputs={n}:normalize=0,asetpts=N/SR/TB,apad=whole_dur={total:.3f},"
               f"atrim=0:{total:.3f},loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[a]")   # loudnorm runs at 192 kHz: resample back
-    run(["ffmpeg", "-v", "error", "-y", *ins, "-filter_complex", ";".join(fl), "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac",
+    run([*FFMPEG, *ins, "-filter_complex", ";".join(fl), "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac",
          "-ar", "48000", "-b:a", "192k", "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)])
 
     # a frame just after every cut, to check before anyone watches it
     ims = []
     for k, s in enumerate(shots):
         p = Path(tmp) / f"k{k}.png"
-        run(["ffmpeg", "-v", "error", "-y", "-ss", f"{min(total - 0.05, s['t'] + 0.3):.3f}", "-i", str(out), "-frames:v", "1", "-vf", "scale=216:384", str(p)])
+        run([*FFMPEG, "-ss", f"{min(total - 0.05, s['t'] + 0.3):.3f}", "-threads:v", "2", "-i", str(out), "-frames:v", "1", "-vf", "scale=216:384", "-threads:v", "1", str(p)])
         ims.append(Image.open(p).convert("RGB"))
     cols = min(8, len(ims))
     sheet_img = Image.new("RGB", (216 * cols, 384 * ((len(ims) + cols - 1) // cols)))
@@ -681,7 +815,8 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
     sheet_path = out.with_name(out.stem + "_cuts.png")
     out.with_name(out.stem + "_fx.json").write_text(json.dumps({"skip": fx_windows}, indent=0))
     sheet_img.save(sheet_path)
-    lufs = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(out), "-af", "ebur128", "-f", "null", "-"], capture_output=True, text=True).stderr
+    lufs = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(out), "-vn", "-af", "ebur128", "-f", "null", "-"],
+                          capture_output=True, text=True).stderr
     m = re.findall(r"I:\s+(-?[\d.]+) LUFS", lufs)
     print(f"wrote {out}: {dur(out):.2f} s, {len(shots)} shots, {m[-1] if m else '?'} LUFS; frames at each cut: {sheet_path}")
 
