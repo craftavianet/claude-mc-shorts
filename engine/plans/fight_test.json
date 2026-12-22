@@ -1,0 +1,18 @@
+{
+  "name": "fight_test",
+  "length": 400,
+  "player": {"pos": [0, 0, 14], "face": [0, 1, 0]},
+  "setup": [
+    "summon warden ~ ~ ~-2 {Rotation:[0f,0f]}",
+    "summon iron_golem ~-4 ~ ~4 {Rotation:[180f,0f]}",
+    "summon iron_golem ~4 ~ ~4 {Rotation:[180f,0f]}"
+  ],
+  "events": [
+    {"t": 5, "cmd": "!fight warden iron_golem", "id": "go"}
+  ],
+  "watch": ["warden", "iron_golem"],
+  "cameras": [
+    {"name": "wide", "pos": [9, 5, 11], "look": [0, 1.4, 1], "fov": 60},
+    {"name": "warden", "frame": {"subjects": ["warden#1"], "size": "wide", "angle": 40, "height": 15}}
+  ]
+}

@@ -17,11 +17,13 @@ import net.minecraft.world.phys.Vec3;
 import java.util.Map;
 
 /**
- * The scripted player. Their keyboard is swapped for an analog input (walk in any direction while looking anywhere;
+ * The scripted main player. Their keyboard is swapped for an analog input (walk in any direction while looking anywhere;
  * the game itself turns the body after the legs, like a real player), and their head follows a damped spring, so turns
  * ease in and out instead of snapping. The player is a normal survival player, so mobs see, chase and react to them.
  *
- * Actions start when the server's scene clock reaches their tick (or their trigger event has fired).
+ * Actions start when the server's scene clock reaches their tick (or their trigger event has fired). Menu actions
+ * (open, inventory, hover, click, close, command) are in Menus. An action with a "who" belongs to a cast member, not to
+ * this player: tick() skips it.
  */
 final class Actor {
 	static final class ScriptedInput extends ClientInput {
@@ -42,14 +44,16 @@ final class Actor {
 	// head spring
 	private static double yaw, pitch, yawV, pitchV, tYaw, tPitch, omega = 8;
 	private static boolean headInit = false;
+	private static double sway = 1;          // 0 = the head holds still (a menu is open)
 
 	// current orders
 	private static double[] walkTo;          // world coordinates
 	private static double walkSpeed = 1, walkWithin = 0.25;
 	private static boolean walkSprint = false, lookPath = true;
 	private static String walkId;
+	private static double walkBest; private static int walkStuck = 0;   // how close it got, and ticks since it last got closer
 	private static double[] lookPoint;        // world coordinates
-	private static String lookEntityType;
+	private static String lookEntityType;     // a type, a cast member's id or a label
 	private static Float lookYaw, lookPitch;
 	private static String attackType; private static double attackRange = 4.5; private static int attackWait = -1; private static String attackId;
 	private static boolean jumpNow = false;
@@ -57,11 +61,12 @@ final class Actor {
 
 	static void reset() {
 		IN.fwd = IN.left = 0; IN.jump = IN.sprint = IN.sneak = false;
-		yaw = pitch = yawV = pitchV = tYaw = tPitch = 0; omega = 8; headInit = false;
-		walkTo = null; walkSpeed = 1; walkWithin = 0.25; walkSprint = false; lookPath = true; walkId = null;
+		yaw = pitch = yawV = pitchV = tYaw = tPitch = 0; omega = 8; headInit = false; sway = 1;
+		walkTo = null; walkStuck = 0; walkSpeed = 1; walkWithin = 0.25; walkSprint = false; lookPath = true; walkId = null;
 		lookPoint = null; lookEntityType = null; lookYaw = null; lookPitch = null;
 		attackType = null; attackWait = -1; attackId = null; jumpNow = false;
 		mineAt = null; mineId = null; digLeft = 0; mining = false;
+		Menus.reset();
 	}
 
 	static void install(Minecraft mc) {
@@ -75,7 +80,41 @@ final class Actor {
 		if (original != null && mc.player != null) mc.player.input = original;   // the keyboard works again
 	}
 
-	private static double[] world(double[] rel) {
+	/** The scene is over: name every order that never got done. */
+	static void finish() {
+		walkOver("the scene ended");
+		if (mineAt != null || digLeft > 0) Director.problem("mine '" + mineId + "' wasn't finished when the scene ended");
+		if (attackWait >= 0) Director.problem("attack '" + attackId + "' never landed: the scene ended");
+		Menus.finish();
+	}
+
+	/** A walk stops before it arrived. Changing course on the way is normal; being stuck, or cut off by the end, is a problem. */
+	private static void walkOver(String why) {
+		if (walkTo == null || (walkStuck < 20 && !Director.sceneDone)) return;
+		var p = Minecraft.getInstance().player;
+		if (p == null) return;
+		Director.problem("walk '" + walkId + "' never arrived: " + Director.r3(Math.hypot(walkTo[0] - p.getX(), walkTo[2] - p.getZ()))
+			+ " blocks short when " + why + (walkStuck >= 20 ? " (stuck against something)" : ""));
+	}
+
+	/** Logs an event from the client thread: the log is kept on the server's. */
+	static void log(Minecraft mc, String name, Map<String, Object> extra) {
+		var server = mc.getSingleplayerServer();
+		if (server != null) server.execute(() -> Director.event(name, Director.serverT, extra));
+	}
+
+	/** Turns the head to a point (world coordinates) and keeps it there. */
+	static void lookAt(double x, double y, double z, double speed) {
+		lookPoint = new double[]{x, y, z}; lookEntityType = null; lookYaw = null; lookPitch = null;
+		omega = speed; lookPath = false;
+		var p = Minecraft.getInstance().player;
+		aimHead(headingTo(p.position(), x, z), -Math.toDegrees(Math.atan2(y - p.getEyeY(), Math.hypot(x - p.getX(), z - p.getZ()))), speed);
+	}
+
+	/** Degrees between where the head is and where it wants to be. */
+	static double offTarget() { return Math.hypot(tYaw - yaw, tPitch - pitch); }
+
+	static double[] world(double[] rel) {
 		double[] o = Director.origin;
 		return new double[]{o[0] + rel[0], o[1] + rel[1], o[2] + rel[2]};
 	}
@@ -92,9 +131,11 @@ final class Actor {
 
 	private static Entity nearest(Minecraft mc, String type, double range) {
 		Entity best = null; double bd = range * range;
+		var one = Director.uuidOf(type);   // a cast member or a label: only that one will do
+		if (one == null) type = Plan.typeId(type);
 		for (Entity e : mc.level.entitiesForRendering()) {
 			if (e == mc.player || !e.isAlive()) continue;
-			if (!BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString().equals(type)) continue;
+			if (one != null ? !one.equals(e.getUUID()) : !BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString().equals(type)) continue;
 			double d = e.distanceToSqr(mc.player);
 			if (d < bd) { bd = d; best = e; }
 		}
@@ -104,37 +145,42 @@ final class Actor {
 	/** Client thread, end of every client tick once the stage is set. */
 	static void tick(Minecraft mc) {
 		LocalPlayer p = mc.player;
+		if (p.input != IN) { original = p.input; p.input = IN; }   // staging in another dimension gives the client a new player
 		if (!headInit) { yaw = tYaw = p.getYRot(); pitch = tPitch = p.getXRot(); headInit = true; }
 		int t = Director.serverT;
 		if (Director.sceneRequested && t >= 0 && !Director.sceneDone) {
 			for (Plan.Action a : Director.plan.actions) {
-				if (a.started) continue;
+				if (a.started || a.who != null) continue;   // "who": a cast member's action, not this player's
 				int due = a.due();
 				if (due < 0 || due > t) continue;
 				a.started = true;
 				start(mc, a, t);
 			}
 		}
+		Menus.tick(mc);
 		perform(mc, Math.max(0, t));
 	}
 
 	private static void start(Minecraft mc, Plan.Action a, int t) {
 		JsonObject o = a.args;
 		String id = a.id != null ? a.id : a.kind;
+		if (Menus.handles(a.kind)) { Menus.start(mc, a, id); return; }
 		switch (a.kind) {
 			case "walk", "sprint" -> {
+				walkOver("the next walk began");
 				walkTo = world(Plan.vec(o.get("to")));
 				walkSprint = a.kind.equals("sprint") || (o.has("sprint") && o.get("sprint").getAsBoolean());
 				walkSpeed = o.has("speed") ? o.get("speed").getAsDouble() : 1.0;
 				walkWithin = o.has("within") ? o.get("within").getAsDouble() : 0.25;
 				lookPath = !o.has("look") || o.get("look").getAsString().equals("path");
-				walkId = id;
+				walkId = id; walkBest = Double.MAX_VALUE; walkStuck = 0;
 			}
-			case "stop" -> { walkTo = null; IN.fwd = IN.left = 0; IN.sprint = false; }
+			case "stop" -> { walkOver("it was told to stop"); walkTo = null; IN.fwd = IN.left = 0; IN.sprint = false; }
 			case "look" -> {
 				lookPoint = null; lookEntityType = null; lookYaw = null; lookPitch = null;
 				if (o.has("at")) lookPoint = world(Plan.vec(o.get("at")));
-				else if (o.has("entity")) lookEntityType = Plan.typeId(o.get("entity").getAsString());
+				else if (o.has("entity")) lookEntityType = o.get("entity").getAsString();
+				else if (o.has("target")) lookEntityType = o.get("target").getAsString();
 				else { lookYaw = o.has("yaw") ? o.get("yaw").getAsFloat() : (float) yaw; lookPitch = o.has("pitch") ? o.get("pitch").getAsFloat() : 0f; }
 				omega = o.has("speed") ? o.get("speed").getAsDouble() : 8;
 				lookPath = false;
@@ -154,7 +200,7 @@ final class Actor {
 			}
 			case "sneak" -> IN.sneak = !o.has("on") || o.get("on").getAsBoolean();
 			case "attack" -> {
-				attackType = Plan.typeId(o.has("entity") ? o.get("entity").getAsString() : "creeper");
+				attackType = o.has("target") ? o.get("target").getAsString() : o.has("entity") ? o.get("entity").getAsString() : "creeper";
 				attackRange = o.has("range") ? o.get("range").getAsDouble() : 4.5;
 				attackWait = 0; attackId = id;
 				return;   // logged when the hit lands (or misses)
@@ -194,7 +240,7 @@ final class Actor {
 				var server = mc.getSingleplayerServer();
 				server.execute(() -> Director.cmd(server, "gamemode " + m + " @a"));
 			}
-			default -> { SceneEngine.LOG.warn("SceneEngine: unknown action '{}'", a.kind); return; }
+			default -> { Director.problem("unknown action \"" + a.kind + "\""); return; }
 		}
 		final int tt = t;
 		var server = mc.getSingleplayerServer();
@@ -225,6 +271,7 @@ final class Actor {
 		if (walkTo != null) {
 			double dist = Math.hypot(walkTo[0] - pos.x, walkTo[2] - pos.z);
 			double heading = headingTo(pos, walkTo[0], walkTo[2]);
+			if (dist < walkBest - 0.05) { walkBest = dist; walkStuck = 0; } else walkStuck++;
 			if (lookPath && dist > 0.8) aimHead(heading, 6, 9);
 			if (dist < walkWithin) {
 				IN.fwd = IN.left = 0; IN.sprint = false;
@@ -272,6 +319,7 @@ final class Actor {
 			Entity e = nearest(mc, attackType, attackRange);
 			if (e == null) {
 				String id = attackId; attackWait = -1;
+				Director.problem("attack '" + id + "' missed: no " + attackType.replace("minecraft:", "") + " within " + attackRange + " blocks");
 				var server = mc.getSingleplayerServer();
 				server.execute(() -> Director.event(id + ".miss", Director.serverT, Map.of("why", "nothing in range")));
 			} else {
@@ -297,10 +345,11 @@ final class Actor {
 			pitchV += (omega * omega * (tPitch - pitch) - 2 * omega * pitchV) * dt;
 			yaw += yawV * dt; pitch += pitchV * dt;
 		}
-		// a little idle sway so a standing player doesn't look frozen
+		// a little idle sway so a standing player doesn't look frozen (it fades out while a menu is open)
+		sway += ((Menus.open(mc) ? 0 : 1) - sway) * 0.3;
 		double s = t / 20.0;
-		float y = (float) (yaw + 0.8 * Math.sin(2 * Math.PI * s / 3.1) + 0.4 * Math.sin(2 * Math.PI * s / 1.6 + 1.0));
-		float pt = (float) Math.max(-89, Math.min(89, pitch + 0.6 * Math.sin(2 * Math.PI * s / 2.6 + 2.0)));
+		float y = (float) (yaw + sway * (0.8 * Math.sin(2 * Math.PI * s / 3.1) + 0.4 * Math.sin(2 * Math.PI * s / 1.6 + 1.0)));
+		float pt = (float) Math.max(-89, Math.min(89, pitch + sway * 0.6 * Math.sin(2 * Math.PI * s / 2.6 + 2.0)));
 		p.setYRot(y); p.setYHeadRot(y); p.setXRot(pt);
 	}
 }

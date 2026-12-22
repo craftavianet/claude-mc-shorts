@@ -11,6 +11,11 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.Pose;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.ai.memory.MemoryStatus;
+import net.minecraft.world.entity.monster.hoglin.Hoglin;
+import net.minecraft.world.entity.monster.piglin.AbstractPiglin;
+import net.minecraft.world.entity.monster.warden.Warden;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -20,7 +25,7 @@ import java.util.Map;
 /**
  * Scene effects that plain commands can't do, written in a plan's events as commands starting with "!".
  * Positions are stage coordinates (like everything in a plan). A <target> is an entity type ("zombie": all of them),
- * a logged label ("creeper#1"), or "tag:<name>" (entities given that tag in a summon).
+ * a logged label ("creeper#1"), a cast member's id, or "tag:<name>" (entities given that tag in a summon).
  *
  *   !crack x y z stage            crack stage 0-9 on a block (-1 clears it)
  *   !walkmob <target> x z [speed] walk mobs to a point, turning first (speed in blocks per tick, default 0.12); logs <target>.arrived
@@ -29,6 +34,8 @@ import java.util.Map;
  *   !charge <target> [1|0]        a ghast opens its mouth to fire
  *   !aim <target> / !unaim <target>   draw a bow (or crossbow) and keep it trained on the player
  *   !path <target> ticks x y z x y z ...   move entities along a smooth curve through the points (!loop: closed loop)
+ *   !fight <A> <B>                two sides fight until one is gone; logs fight.end. Works for mobs that never would by
+ *                                 themselves (a warden digging away, piglins turning into zombies); wakes NoAI mobs
  *   !hp n                         set the player's health (hearts in the HUD)
  *   !warn n                       set the player's warden warning level (0-4)
  *   !shriek x y z                 make the sculk shrieker there shriek at the player
@@ -45,6 +52,7 @@ final class Specials {
 	record Ghost(int t0, String kind, double x, double y, double z, double yaw, int ticks) {}
 	record Ring(int t0, double x, double y, double z, double r, int ticks, float[] rgb) {}
 	record Bump(int t0, String tag) {}
+	record Fight(String a, String b) {}
 	record Box(int t0, double x1, double y1, double z1, double x2, double y2, double z2, int ticks, float[] rgb) {}
 	static final List<Box> BOXES = new ArrayList<>();
 
@@ -54,11 +62,12 @@ final class Specials {
 	static final List<Ring> RINGS = new ArrayList<>();
 	static final List<Bump> BUMPS = new ArrayList<>();
 	static final List<String> AIMERS = new ArrayList<>();
+	static final List<Fight> FIGHTS = new ArrayList<>();
 	static long[] lapse;   // {t0, from, to, ticks}
 	static int bumps = 0;
 
 	static void reset() {
-		WALKS.clear(); BOXES.clear(); CURVES.clear(); GHOSTS.clear(); RINGS.clear(); BUMPS.clear(); AIMERS.clear(); lapse = null; bumps = 0;
+		WALKS.clear(); BOXES.clear(); CURVES.clear(); GHOSTS.clear(); RINGS.clear(); BUMPS.clear(); AIMERS.clear(); FIGHTS.clear(); lapse = null; bumps = 0;
 	}
 
 	static double[] w(String x, String y, String z) {
@@ -71,8 +80,9 @@ final class Specials {
 	static List<Entity> targets(ServerLevel l, String sel) {
 		List<Entity> out = new ArrayList<>();
 		for (Entity e : l.getAllEntities()) {
-			if (!e.isAlive() || e instanceof ServerPlayer) continue;
-			if (sel.startsWith("tag:") ? e.entityTags().contains(sel.substring(4))
+			if (!e.isAlive() || e instanceof ServerPlayer && !(e instanceof Cast.Member)) continue;
+			if (e instanceof Cast.Member m ? sel.equals(m.id) || sel.startsWith("tag:") && e.entityTags().contains(sel.substring(4))
+				: sel.startsWith("tag:") ? e.entityTags().contains(sel.substring(4))
 				: sel.contains("#") ? sel.equals(Director.labelOf(e))
 				: BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString().equals(Plan.typeId(sel))) out.add(e);
 		}
@@ -82,22 +92,31 @@ final class Specials {
 	static float yawTo(double fx, double fz, double tx, double tz) { return (float) Math.toDegrees(Math.atan2(-(tx - fx), tz - fz)); }
 
 	static void turn(Entity e, float yaw) {
+		if (e instanceof Cast.Member m) { m.face(yaw); return; }
 		e.setYRot(yaw);
 		if (e instanceof LivingEntity le) { le.setYHeadRot(yaw); le.setYBodyRot(yaw); }
+	}
+
+	/** Moves an entity by hand. A cast member's own physics would add a fall to it. */
+	private static void place(Entity e, double x, double y, double z) {
+		e.setPos(x, y, z);
+		if (e instanceof Cast.Member m) { m.setDeltaMovement(0, 0, 0); m.resetFallDistance(); }
 	}
 
 	/** Runs one "!" command (the leading "!" removed). Returns false if it isn't one we know. */
 	static boolean run(MinecraftServer s, int t, String c) {
 		String[] a = c.trim().split("\\s+");
 		ServerLevel l = Director.level(s);
-		ServerPlayer sp = s.getPlayerList().getPlayers().isEmpty() ? null : s.getPlayerList().getPlayers().get(0);
+		ServerPlayer sp = Director.mainPlayer(s);
+		if (List.of("walkmob", "face", "pose", "charge", "aim", "path", "loop", "fight").contains(a[0]) && targets(l, a[1]).isEmpty())
+			Director.problem("!" + a[0] + ": nothing here matches '" + a[1] + "'");
 		switch (a[0]) {
 			case "mark" -> { }   // does nothing: names a moment in the log (with an event "id")
 			case "crack" -> l.destroyBlockProgress(7_700_000 + (a[1] + a[2] + a[3]).hashCode() % 100_000, block(a[1], a[2], a[3]), Integer.parseInt(a[4]));
 			case "walkmob" -> { WALKS.removeIf(m -> m.target.equals(a[1])); double[] p = w(a[2], "0", a[3]);
 				WALKS.add(new Walk(a[1], p[0], p[2], a.length > 4 ? Double.parseDouble(a[4]) : 0.12)); }
 			case "face" -> { double[] p = w(a[2], "0", a[3]); for (Entity e : targets(l, a[1])) turn(e, yawTo(e.getX(), e.getZ(), p[0], p[2])); }
-			case "pose" -> { Pose pose = Pose.valueOf(a[2].toUpperCase(Locale.ROOT)); for (Entity e : targets(l, a[1])) e.setPose(pose); }
+			case "pose" -> { Pose pose = Pose.valueOf(a[2].toUpperCase(Locale.ROOT)); for (Entity e : targets(l, a[1])) if (e instanceof Cast.Member m) m.hold(pose); else e.setPose(pose); }
 			case "charge" -> { for (Entity e : targets(l, a[1])) if (e instanceof net.minecraft.world.entity.monster.Ghast g) g.setCharging(a.length < 3 || a[2].equals("1")); }
 			case "aim" -> { for (Entity e : targets(l, a[1])) if (e instanceof Mob m) { m.setAggressive(true); m.startUsingItem(InteractionHand.MAIN_HAND); } AIMERS.add(a[1]); }
 			case "unaim" -> { for (Entity e : targets(l, a[1])) if (e instanceof Mob m) { m.stopUsingItem(); m.setAggressive(false); } AIMERS.remove(a[1]); }
@@ -108,16 +127,21 @@ final class Specials {
 				CURVES.removeIf(q -> q.target.equals(a[1]));
 				CURVES.add(new Curve(a[1], t, Integer.parseInt(a[2]), pts, a[0].equals("loop")));
 			}
+			case "fight" -> {
+				if (targets(l, a[2]).isEmpty()) Director.problem("!fight: nothing here matches '" + a[2] + "'");
+				FIGHTS.removeIf(f -> f.a.equals(a[1]) && f.b.equals(a[2]));
+				FIGHTS.add(new Fight(a[1], a[2]));
+			}
 			case "hp" -> { if (sp != null) sp.setHealth(Float.parseFloat(a[1])); }
 			case "warn" -> { if (sp != null) sp.getWardenSpawnTracker().setWarningLevel(Integer.parseInt(a[1])); }
 			case "shriek" -> {
 				BlockPos q = block(a[1], a[2], a[3]);
 				if (l.getBlockEntity(q) instanceof net.minecraft.world.level.block.entity.SculkShriekerBlockEntity be && sp != null) be.tryShriek(l, sp);
-				else SceneEngine.LOG.warn("SceneEngine: !shriek: no sculk shrieker at {}", q);
+				else Director.problem("!shriek: no sculk shrieker at " + a[1] + " " + a[2] + " " + a[3]);
 			}
 			case "sleep" -> {
 				BlockPos q = block(a[1], a[2], a[3]);
-				if (l.isBrightOutside()) SceneEngine.LOG.warn("SceneEngine: !sleep in daytime: Minecraft wakes the player at once. Set the time to night first (time set 13000)");
+				if (l.isBrightOutside()) Director.problem("!sleep in daytime: Minecraft wakes the player at once. Set the time to night first (time set 13000)");
 				if (sp != null) { sp.startSleeping(q); Director.event("sleep", t, Map.of("bed", q.getX() + "," + q.getY() + "," + q.getZ())); }
 			}
 			case "timelapse" -> lapse = new long[]{t, Long.parseLong(a[1]), Long.parseLong(a[2]), Long.parseLong(a[3])};
@@ -146,7 +170,7 @@ final class Specials {
 
 	static void tick(MinecraftServer s, int t) {
 		ServerLevel l = Director.level(s);
-		ServerPlayer sp = s.getPlayerList().getPlayers().isEmpty() ? null : s.getPlayerList().getPlayers().get(0);
+		ServerPlayer sp = Director.mainPlayer(s);
 		for (Walk m : new ArrayList<>(WALKS)) {
 			boolean all = true;
 			for (Entity e : targets(l, m.target)) {
@@ -159,11 +183,12 @@ final class Specials {
 				all = false;
 				if (Math.abs(Mth.wrapDegrees(want - cur)) > 50) continue;   // turn first, then walk
 				double k = Math.min(m.speed, d - 0.2) / d, nx = e.getX() + dx * k, nz = e.getZ() + dz * k;
-				e.setPos(nx, ground(l, nx, e.getY(), nz), nz);   // works with NoAI mobs too; the legs animate from the movement
+				place(e, nx, ground(l, nx, e.getY(), nz), nz);   // works with NoAI mobs too; the legs animate from the movement
 				if (e instanceof Mob mob) mob.getNavigation().stop();
 			}
 			if (all) { WALKS.remove(m); Director.event(m.target + ".arrived", t, null); }
 		}
+		for (Fight f : new ArrayList<>(FIGHTS)) fight(l, f, t);
 		for (String tg : AIMERS) for (Entity e : targets(l, tg)) if (e instanceof Mob m && sp != null) {
 			double dx = sp.getX() - m.getX(), dz = sp.getZ() - m.getZ(), dy = sp.getEyeY() - m.getEyeY();
 			float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz)), pit = (float) -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz)));
@@ -177,7 +202,7 @@ final class Specials {
 			double[] q = spline(c.pts, uu, c.loop), q2 = spline(c.pts, Math.min(c.loop ? uu + 0.02 : 1.0, uu + 0.02), c.loop);
 			double dx = q2[0] - q[0], dy = q2[1] - q[1], dz = q2[2] - q[2];
 			float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz)), pit = (float) -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz)));
-			for (Entity e : targets(l, c.target)) { e.setPos(q[0], q[1], q[2]); turn(e, yaw); e.setXRot(pit); }
+			for (Entity e : targets(l, c.target)) { place(e, q[0], q[1], q[2]); turn(e, yaw); e.setXRot(pit); }
 		}
 		for (Ghost g : new ArrayList<>(GHOSTS)) ghost(s, g, t);
 		for (Ring r : new ArrayList<>(RINGS)) {
@@ -221,6 +246,61 @@ final class Specials {
 			if (u <= lapse[3]) { double e = u / (double) lapse[3]; e = e * e * (3 - 2 * e); Director.cmdAbs(s, "time set " + (lapse[1] + Math.round((lapse[2] - lapse[1]) * e))); }
 			else lapse = null;
 		}
+	}
+
+	/** In a plan with a !fight, a Warden must not start digging in the second before t = 0: once begun, it digs to the end. */
+	static void keepWardensUp(MinecraftServer s) {
+		if (Director.plan.events.stream().noneMatch(e -> e.cmds.stream().anyMatch(c -> c.startsWith("!fight")))) return;
+		for (Entity e : Director.level(s).getAllEntities())
+			if (e instanceof Warden w) w.getBrain().setMemoryWithExpiry(MemoryModuleType.DIG_COOLDOWN, net.minecraft.util.Unit.INSTANCE, 1200L);
+	}
+
+	/** Keeps both sides of a fight on each other: whoever has no living enemy in sight gets the nearest one. Checked every
+	 *  other tick, because mobs drop a target, or pick the player, by their own rules. */
+	private static void fight(ServerLevel l, Fight f, int t) {
+		List<Entity> a = targets(l, f.a), b = targets(l, f.b);
+		if (a.isEmpty() || b.isEmpty()) {
+			FIGHTS.remove(f);
+			Director.event("fight.end", t, Map.of("winner", !a.isEmpty() ? f.a : !b.isEmpty() ? f.b : "nobody"));
+			return;
+		}
+		if (t % 2 != 0) return;
+		for (Entity e : a) if (e instanceof Mob m) engage(m, b, a);
+		for (Entity e : b) if (e instanceof Mob m) engage(m, a, b);
+	}
+
+	private static void engage(Mob m, List<Entity> enemies, List<Entity> own) {
+		if (m.isNoAi()) m.setNoAi(false);
+		// outside the Nether these turn into zombies after 15 seconds
+		if (m instanceof AbstractPiglin p) p.setImmuneToZombification(true);
+		if (m instanceof Hoglin h) h.setImmuneToZombification(true);
+		LivingEntity target = m.getTarget();
+		if (target == null || !target.isAlive() || own.contains(target) || !enemies.contains(target)) {
+			target = null;
+			double best = Double.MAX_VALUE;
+			for (Entity e : enemies) if (e != m && !own.contains(e) && e instanceof LivingEntity le && m.distanceToSqr(e) < best) { best = m.distanceToSqr(e); target = le; }
+			if (target == null) return;
+		}
+		var brain = m.getBrain();
+		if (m instanceof Warden w) {
+			// a summoned warden has no dig cooldown, and digging away outranks fighting; and it drops a target it isn't angry at
+			brain.setMemoryWithExpiry(MemoryModuleType.DIG_COOLDOWN, net.minecraft.util.Unit.INSTANCE, 1200L);
+			w.increaseAngerAt(target, 150, false);
+			if (w.getTarget() != target) w.setAttackTarget(target);
+		} else if (brain.checkMemory(MemoryModuleType.ATTACK_TARGET, MemoryStatus.REGISTERED)) {   // mobs that think with a "brain"
+			if (brain.checkMemory(MemoryModuleType.ANGRY_AT, MemoryStatus.REGISTERED))   // a piglin only keeps a target it's angry at
+				brain.setMemoryWithExpiry(MemoryModuleType.ANGRY_AT, target.getUUID(), 600L);
+			brain.eraseMemory(MemoryModuleType.AVOID_TARGET);   // piglins and hoglins run from a larger group
+			if (m.getTarget() != target) {
+				brain.eraseMemory(MemoryModuleType.CANT_REACH_WALK_TARGET_SINCE);
+				brain.setMemory(MemoryModuleType.ATTACK_TARGET, target);
+			}
+		} else if (m.getTarget() != target) m.setTarget(target);
+	}
+
+	/** The scene is over: name every mob walk that never got there. */
+	static void finish() {
+		for (Walk m : WALKS) Director.problem("!walkmob " + m.target + " never arrived");
 	}
 
 	/** The floor under (x, z) near height y: the top of the first solid block from y + 1.5 down to y - 3. */

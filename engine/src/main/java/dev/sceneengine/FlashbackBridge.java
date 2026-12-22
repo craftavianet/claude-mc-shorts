@@ -21,7 +21,10 @@ import java.nio.file.Path;
 final class FlashbackBridge {
 	static void startRecording() {
 		Flashback.getConfig().recordingControls.quicksave = true;   // save straight into flashback/replays, no dialog
-		Flashback.getConfig().recording.recordHotbar = true;        // the player's hotbar + XP go into the replay (pov HUD)
+		// what the player sees goes into the replay for pov cameras: hotbar, XP, health, open menus and the mouse
+		// (0.50.0's name for it; it used to be recordHotbar, for the hotbar and XP alone)
+		Flashback.getConfig().recording.recordFirstPerson = true;
+		Flashback.getConfig().recording.localPlayerUpdatesPerSecond = 60;   // smooth head turns in first person (20 = one per tick)
 		Flashback.startRecordingReplay();
 	}
 
@@ -101,7 +104,7 @@ final class FlashbackBridge {
 		Minecraft mc = Minecraft.getInstance();
 		state.replayVisuals.overrideTimeOfDay = Director.plan.exportTimeOfDay;   // -1 = as recorded
 		state.replayVisuals.showHotbar = true;
-		state.replayVisuals.renderNametags = false;   // no "Actor" tag over the player
+		state.replayVisuals.renderNametags = Director.plan.cast.stream().anyMatch(c -> c.nametag);   // no "Actor" tag over the player
 		String[] enc = VideoCodec.H264.getEncoders();
 		ExportSettings settings = new ExportSettings("scene-engine", state, pos, yaw, pitch, w, h, start, end,
 			ExportProjection.PERSPECTIVE, 1.0f, fps, false, false,

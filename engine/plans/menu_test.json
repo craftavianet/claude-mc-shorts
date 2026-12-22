@@ -1,0 +1,23 @@
+{
+  "name": "menu_test",
+  "length": 260,
+  "player": {"pos": [0, 0, 0], "face": [0, 0.5, 2]},
+  "setup": [
+    "setblock ~ ~ ~2 chest[facing=north]{Items:[{Slot:4b,id:\"golden_apple\",count:3},{Slot:11b,id:\"diamond_sword\",count:1},{Slot:13b,id:\"emerald\",count:32},{Slot:15b,id:\"ender_pearl\",count:8}]}",
+    "give @a bread 5"
+  ],
+  "actions": [
+    {"t": 20, "do": "open", "at": [0, 0, 2], "id": "chest"},
+    {"after": "chest", "delay": 15, "do": "hover", "slot": 11, "id": "over_sword"},
+    {"after": "over_sword", "delay": 15, "do": "click", "slot": 13, "id": "take"},
+    {"after": "take", "delay": 10, "do": "click", "slot": 58, "id": "put"},
+    {"after": "put", "delay": 10, "do": "click", "slot": 11, "shift": true, "id": "quick"},
+    {"after": "quick", "delay": 15, "do": "close", "id": "shut"},
+    {"after": "shut", "delay": 15, "do": "inventory", "id": "bag"},
+    {"after": "bag", "delay": 12, "do": "hover", "slot": 40, "id": "over_emeralds"},
+    {"after": "over_emeralds", "delay": 25, "do": "close", "id": "done"}
+  ],
+  "cameras": [
+    {"name": "eyes", "pov": true, "guiScale": 3}
+  ]
+}

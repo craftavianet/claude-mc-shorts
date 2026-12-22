@@ -10,8 +10,8 @@ Fix what fails first. Say what you checked.
 
 ## Script
 - [ ] Sentence one has the number or the curiosity gap, with no build-up.
-- [ ] 3.8-4.0 words/s for the planned length; `check_script.py` passes with no FAIL.
-- [ ] Every claim is sourced in `2-facts.md`, true as worded, for the stated edition/version.
+- [ ] The pace fits the planned length (English 3.8-4.0 words/s, Turkish ~2.2); `check_script.py --lang` passes with no FAIL.
+- [ ] Every claim is sourced in `2-facts.md`, true as worded, for the stated edition/version (in Turkish the checker lists them).
 - [ ] No hedging words; no repeated openers; crutch words at most twice.
 - [ ] Ends on a twist or a joke + a physical punchline. No outro.
 
@@ -38,6 +38,8 @@ Fix what fails first. Say what you checked.
 - [ ] The ending shows the character or the punchline, and the last frame IS the punchline.
 
 ## Finished cut only
+- [ ] `python3 engine/tools/qc.py short.mp4` ends in PASS, or WARN with each warning looked at. Then open `short_qc.jpg`:
+      it doesn't know about walls, blocks and items, or whether the picture is any good.
 - [ ] Every camera's `smooth:` line from the run said OK or WARN (no FAIL), and each WARN second was watched frame by frame.
 - [ ] `python3 engine/tools/check_smooth.py short.mp4` passes: no frozen frames, no frame stepping backwards, no camera
       lurching fast-slow. It prints the seconds; give them as timestamps if anything is flagged.

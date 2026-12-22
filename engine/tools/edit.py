@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """The editor: voice + recorded scenes -> a finished vertical Short (1080x1920, 60 fps, -14 LUFS; EDIT_FPS=30 for 30).
 
-  python3 tools/edit.py edit.json            -> the Short, plus <out>_cuts.png (a frame at every cut, to check)
+  python3 tools/edit.py edit.json            -> the Short, plus <out>_qc.jpg (3 labelled frames per shot) and <out>_qc.json
+  python3 tools/edit.py edit.json --no-check -> the same without the final check (then <out>_cuts.png: a frame per cut)
+
+tools/qc.py checks the edit twice: before rendering (enough recorded video for every shot, the named things really in
+the picture, text that fits) and after it (size, length, held or black picture, loudness). A FAIL ends with exit code 1;
+one found before rendering stops there, so a bad shot costs nothing.
 
 Everything is timed on the voice. Each shot starts on a word of the script (a phrase you quote), shows the recorded
 moment you name, and lasts until the next shot starts, so every cut lands on the words and the picture always matches
@@ -28,20 +33,26 @@ edit.json:
 }
 Shot fields:
   at      where it starts: 0, a phrase from the script ("the fuse starts"; add "#2" for its second time), or seconds
-  src     "<scene>/<camera>": a camera video scene.py exported
+  src     "<scene>/<camera>": a camera video scene.py exported; or {"file": "clip.mp4"}: any video from outside (path
+          relative to edit.json, any size: it's scaled and cropped to fill 1080x1920; no sound track = silence)
   start   what the first frame shows: a scene tick, a logged event ("big_orb", "creeper#1.swell_start"), plus or
           minus seconds ("big_orb-0.3"), or "<column>@<event>" = the first tick after the event where that log
-          column changes ("xpLevel@big_orb": the moment the level number changes)
+          column changes ("xpLevel@big_orb": the moment the level number changes). For a "file": seconds into the clip
+  shows   ["zoglin#1", "player", ...]: what the viewer must see in this shot, by its label in log.json (a bare type,
+          "zoglin", = any of them). The check fails when it isn't really in the picture; [] = nothing to check.
+          Without "shows" the mob names spoken during the shot are looked for, and only warn
+  crop    "menu": the middle of a 1620-wide pov export (an open chest or inventory). Without it such an export shows
+          its lower middle, where the hotbar is
   speed   0.5 = half-speed slow motion: export that camera at "fps": 120 (60 / speed). With fewer frames the missing
           ones are blended in, which is smooth but softer
   band    "<scene>/<pov camera>": the real HUD (hearts, XP bar, hotbar) from a first-person export, doubled in size
-          along the bottom, at the same moment
+          along the bottom, at the same moment; or {"src": ..., "start": ...} for another moment or a 1620x2880 "file"
   whip    a fast blurred whip into this shot, with a whoosh (use at a new place or section, about 3 per Short)
   burst   a white pixel burst over the cut into this shot, with a pop (a punchy reveal; use it once or twice)
   grade   an extra ffmpeg filter for this shot (e.g. "eq=gamma=1.2"); experimental: not used in a test edit yet
   shake   [seconds into the shot, ...]: an impact shake that dies away
   punch   [seconds into the shot, ...]: a quick zoom punch-in that eases back
-  split   {"src": "<scene>/<camera>", "start": ...}: two views side by side (the middle half of each)
+  split   {"src": "<scene>/<camera>" or {"file": ...}, "start": ...}: two views side by side (the middle half of each)
 Captions: "y" is the top of the caption line (default 1150, just above the HUD band, which starts at 1310). "minecraft" (the game's own font, from your installed game) or "plain"; key words in colour:
   w white, y yellow, a aqua, r red, g green, p purple, o orange.
 Graphics ("graphics": [...]), drawn in the game's own font, each with "at" and "until" (a phrase) or "dur" (seconds):
@@ -50,7 +61,13 @@ Graphics ("graphics": [...]), drawn in the game's own font, each with "at" and "
   {"kind": "chat", "text": "<Friend> bro"}   a chat line
   {"kind": "iris", "x": 540, "y": 760, "radius": 260}   a spyglass iris closing on a point, then opening
   {"kind": "flash", "dur": 0.2}              a white flash on an impact
-Sounds: whoosh, pop, click, levelup, orb, hit, explode (from your installed game where needed), or a file path.
+  {"kind": "image", "file": "logo.png", "x": 540, "y": 700, "width": 420}   a picture that pops in and out
+  {"kind": "card", "lines": ["PLAY NOW", "play.example.net", "Java + Bedrock"], "y": 760, "image": "logo.png"}
+                                             a closing card: up to 3 lines on a see-through panel, the 2nd the big one
+                                             (a line can be {"text", "color", "size"}); stays to the end without dur/until
+  Text wider than the frame is made smaller, one whole step at a time, with a note.
+Sounds: whoosh, pop, click, levelup, orb, hit, explode, a file path, or any sound of your installed game, by its file
+("mob/ravager/roar1") or event ("entity.ravager.roar"). An unknown name stops with the nearest ones. Music is left out.
 """
 import difflib
 import glob
@@ -123,6 +140,30 @@ def dur(f):
     return float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)]).decode())
 
 
+_PROBED = {}
+
+
+def probe(f):
+    """Size, frame rate, video and audio length of a file, read once: {"w", "h", "fps", "video", "audio"} (None = none)."""
+    f = str(f)
+    if f not in _PROBED:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height,r_frame_rate,duration:"
+                            "stream_side_data=rotation:format=duration", "-of", "json", f], capture_output=True)
+        d = json.loads(r.stdout or b"{}")
+        out = {"w": 0, "h": 0, "fps": 0.0, "video": None, "audio": None}
+        for s in d.get("streams", []):
+            n = float(s.get("duration") or d["format"].get("duration") or 0)
+            if s["codec_type"] == "video" and out["video"] is None:
+                a, b = s["r_frame_rate"].split("/")
+                out.update(w=s["width"], h=s["height"], fps=float(a) / float(b or 1) if float(b) else 0.0, video=n)
+                if any(abs(int(x.get("rotation", 0))) % 180 == 90 for x in s.get("side_data_list", [])):   # a phone clip
+                    out.update(w=s["height"], h=s["width"])
+            elif s["codec_type"] == "audio" and out["audio"] is None:
+                out["audio"] = n
+        _PROBED[f] = out
+    return _PROBED[f]
+
+
 def norm(s):
     # Turkish-aware: keep letters like ç ğ ı ö ş ü (the original kept only a-z)
     s = s.replace("İ", "i").replace("I", "ı").lower()
@@ -156,7 +197,7 @@ LAUNCHER = launcher_dir()
 
 
 def game_jar():
-    mc = [l.split("=", 1)[1].strip() for l in open(ROOT / "gradle.properties") if l.startswith("minecraft_version")][0]
+    mc = [l.split("=", 1)[1].strip() for l in open(ROOT / "gradle.properties", encoding="utf-8") if l.startswith("minecraft_version")][0]
     for p in (GRADLE / f"caches/fabric-loom/{mc}/minecraft-client.jar",
               LAUNCHER / f"versions/{mc}/{mc}.jar"):
         if p.exists():
@@ -164,20 +205,71 @@ def game_jar():
     return None
 
 
+_SOUNDS = None
+
+
+def sound_index():
+    """Every sound of the installed game: {name: file}, by file ("mob/ravager/roar1") and by the game's own event name
+    ("entity.ravager.roar": its first file). Empty when the game's assets aren't on this computer."""
+    global _SOUNDS
+    if _SOUNDS is None:
+        _SOUNDS = {}
+        for base in (GRADLE / "caches/fabric-loom/assets", LAUNCHER / "assets"):
+            for idx in sorted(base.glob("indexes/*.json"), key=os.path.getmtime, reverse=True):
+                objs = json.load(open(idx, encoding="utf-8")).get("objects", {})
+
+                def path(key):
+                    return base / "objects" / objs[key]["hash"][:2] / objs[key]["hash"]
+                for k in objs:
+                    if k.startswith("minecraft/sounds/") and k.endswith(".ogg"):
+                        _SOUNDS.setdefault(k[17:-4], path(k))
+                events = path("minecraft/sounds.json") if "minecraft/sounds.json" in objs else None
+                if events and events.exists():
+                    for ev, d in json.load(open(events, encoding="utf-8")).items():
+                        first = next((x if isinstance(x, str) else x["name"] for x in d.get("sounds", [])
+                                      if isinstance(x, str) or x.get("type") != "event"), None)
+                        if first and first.split(":")[-1] in _SOUNDS:
+                            _SOUNDS.setdefault(ev, _SOUNDS[first.split(":")[-1]])
+    return _SOUNDS
+
+
 def game_sound(name, tmp):
     """A vanilla sound (e.g. 'random/levelup') from the game's downloaded assets, as wav; None if not found."""
-    idx_dirs = [GRADLE / "caches/fabric-loom/assets", LAUNCHER / "assets"]
-    for base in idx_dirs:
-        for idx in sorted(base.glob("indexes/*.json"), key=os.path.getmtime, reverse=True):
-            objs = json.load(open(idx)).get("objects", {})
-            o = objs.get(f"minecraft/sounds/{name}.ogg")
-            if o:
-                f = base / "objects" / o["hash"][:2] / o["hash"]
-                if f.exists():
-                    out = Path(tmp) / (name.replace("/", "_") + ".wav")
-                    run(["ffmpeg", "-v", "error", "-y", "-i", str(f), "-ac", "2", "-ar", "48000", str(out)])
-                    return out
-    return None
+    f = sound_index().get(name)
+    if not f or not f.exists():
+        return None
+    out = Path(tmp) / (name.replace("/", "_") + ".wav")
+    run(["ffmpeg", "-v", "error", "-y", "-i", str(f), "-ac", "2", "-ar", "48000", str(out)])
+    return out
+
+
+NAMED = {"whoosh": None, "pop": None, "click": "random/click", "levelup": "random/levelup", "orb": "random/orb",
+         "hit": "damage/hit1", "explode": "random/explode1"}      # whoosh and pop are made here, the rest is the game's
+
+
+def find_sound(name, here, tmp):
+    """The wav for a "sounds" entry: one of NAMED, a file, or any sound of the game. A wrong name stops the edit with
+    the nearest ones (a skipped sound is easy to miss)."""
+    if name in NAMED:
+        src = game_sound(NAMED[name], tmp) if NAMED[name] else name
+        if src is None:
+            print(f"note: sound {name} not found (start the game once, it downloads them), skipped")
+        return src
+    if (here / name).is_file():
+        return here / name
+    want = re.sub(r"^(mc|minecraft):", "", name)
+    if re.match(r"(music|records|music_disc)[./]", want):
+        sys.exit(f'sound "{name}" is the game\'s music: it gets videos claimed. For music use "music" with a track you may use')
+    src = game_sound(want, tmp)
+    if src:
+        return src
+    known = [k for k in sound_index() if not re.match(r"(music|records|music_disc)[./]", k)]
+    if not known:
+        sys.exit(f'sound "{name}": no such file, and the game\'s own sounds aren\'t on this computer (start the game once)')
+    tail = [t for t in re.split(r"[/.]", want.lower()) if len(t) > 2]
+    near = difflib.get_close_matches(want, known, 5, 0.6)
+    near += sorted((k for k in known if k not in near and tail and all(t in k for t in tail[-2:])), key=len)[:5]
+    sys.exit(f'no sound called "{name}"' + (f'. Near it: {", ".join(near)}' if near else "") + f' (or use one of {", ".join(NAMED)}, or a file)')
 
 
 _FONT = None
@@ -242,7 +334,7 @@ def whisper_words(voice, tmp):
     subprocess.run([cli, "-m", str(model), "-f", str(w16), "-ml", "1", "-oj", "-of", str(base), "-l", lang(), "-np"],
                    capture_output=True, check=True)
     out = []
-    for s in json.load(open(str(base) + ".json"))["transcription"]:
+    for s in json.load(open(str(base) + ".json", encoding="utf-8"))["transcription"]:
         raw = s["text"]
         if not raw.strip() or raw.strip().startswith("["):
             continue
@@ -296,11 +388,11 @@ def phrase_time(words, phrase):
 class Scene:
     def __init__(self, folder):
         self.dir = folder
-        self.log = json.load(open(folder / "log.json"))
+        self.log = json.load(open(folder / "log.json", encoding="utf-8"))
         plan = folder / "plan.json"
-        self.plan = json.load(open(plan)) if plan.exists() else find_plan(folder.name)
+        self.plan = json.load(open(plan, encoding="utf-8")) if plan.exists() else find_plan(folder.name)
         used = folder / "cameras_used.json"
-        self.cams = {c["name"]: c for c in (json.load(open(used)) if used.exists() else self.plan.get("cameras", []))}
+        self.cams = {c["name"]: c for c in (json.load(open(used, encoding="utf-8")) if used.exists() else self.plan.get("cameras", []))}
         self.rows = self.log["player"]["rows"]
         self.cols = self.log["player"]["columns"]
 
@@ -343,7 +435,7 @@ class Scene:
 def find_plan(name):
     for p in glob.glob(str(ROOT / "plans" / "**" / "*.json"), recursive=True):
         try:
-            d = json.load(open(p))
+            d = json.load(open(p, encoding="utf-8"))
         except Exception:
             continue
         if isinstance(d, dict) and d.get("name") == name:
@@ -386,11 +478,16 @@ def mc_caption(sheet, words, scale):
     return halo
 
 
-def plain_caption(words, font_size=78):
-    from PIL import Image, ImageDraw, ImageFont
+def plain_font(size):
+    from PIL import ImageFont
     fonts = ["/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/Library/Fonts/Arial Bold.ttf",
              str(Path(os.environ.get("WINDIR") or "C:/Windows") / "Fonts" / "arialbd.ttf")]
-    f = next((ImageFont.truetype(p, font_size) for p in fonts if os.path.exists(p)), ImageFont.load_default(font_size))
+    return next((ImageFont.truetype(p, size) for p in fonts if os.path.exists(p)), ImageFont.load_default(size))
+
+
+def plain_caption(words, font_size=78):
+    from PIL import Image, ImageDraw
+    f = plain_font(font_size)
     text = " ".join(w for w, _ in words)
     d0 = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
     bw = int(d0.textlength(text, font=f)) + 40
@@ -401,6 +498,23 @@ def plain_caption(words, font_size=78):
         d.text((x, 10), w, font=f, fill=(*COL.get(c, COL["w"]), 255), stroke_width=7, stroke_fill=(0, 0, 0, 255))
         x += int(d.textlength(w + " ", font=f))
     return img
+
+
+HALO = 12              # mc_caption's soft shadow around the letters (6 px a side): it may leave the frame, letters may not
+
+
+def fit_text(sheet, words, size, limit):
+    """The text at this size, or at the largest smaller whole step that fits (half a step would blur the pixel font)."""
+    im = mc_caption(sheet, words, size)
+    while im.width - HALO > limit and size > 2:
+        size -= 1
+        im = mc_caption(sheet, words, size)
+    return im, size
+
+
+def shrunk(what, want, got):
+    """The note about a text fit_text() had to make smaller (an empty list when it fitted)."""
+    return [] if got == want else [f"{what} is too wide at size {want}, drawn at {got}" + (": hard to read on a phone, shorten it" if got < 4 else "")]
 
 
 # ------------------------------------------------------------------ graphics
@@ -480,19 +594,76 @@ def pointer():
     return im
 
 
-def graphic_frames(g, sheet, length):
-    """Yield transparent frames at the configured edit frame rate."""
+CARD_LINES = [("w", 7), ("y", 11), ("w", 5)]      # colour and size of a card's lines: what, the address, the small print
+
+
+def card_image(g, sheet, here):
+    """The closing card: an optional picture and up to 3 lines, centred on a see-through black panel."""
+    from PIL import Image, ImageDraw
+    lines = g.get("lines") or []
+    if not 1 <= len(lines) <= 3:
+        sys.exit('a "card" takes 1 to 3 "lines"')
+    rows, notes, gap, pad = [], [], 18, 44
+    if g.get("image"):
+        rows.append(picture(here / g["image"], int(g.get("image_width", 300))))
+    for l, (col, size) in zip(lines, CARD_LINES if len(lines) > 1 else CARD_LINES[1:]):
+        l = l if isinstance(l, dict) else {"text": l}
+        want = int(l.get("size", size))
+        im, got = fit_text(sheet, [(str(l["text"]), l.get("color", col))], want, W - 80 - 2 * pad)
+        notes += shrunk(f'card line "{l["text"]}"', want, got)
+        rows.append(im)
+    w, h = max(r.width for r in rows) + 2 * pad, sum(r.height for r in rows) + gap * (len(rows) - 1) + 2 * pad
+    im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(im).rectangle((0, 0, w - 1, h - 1), fill=(0, 0, 0, int(255 * float(g.get("opacity", 0.6)))), outline=(255, 255, 255, 110), width=4)
+    y = pad
+    for r in rows:
+        im.alpha_composite(r, ((w - r.width) // 2, y))
+        y += r.height + gap
+    return im, notes
+
+
+def picture(path, width):
+    from PIL import Image
+    if not path.exists():
+        sys.exit(f"image not found: {path}")
+    im = Image.open(path).convert("RGBA")
+    # small pixel art (an item texture) stays sharp, anything else is scaled smoothly
+    return im.resize((width, max(1, round(im.height * width / im.width))), Image.NEAREST if width >= 4 * im.width else Image.LANCZOS)
+
+
+def graphic_art(g, sheet, here):
+    """The still picture of a graphic and where its middle goes: (image, (x, y), notes); (None, None, []) for effects."""
+    from PIL import Image
+    kind = g.get("kind", "text")
+    if kind == "text":
+        x, y, size = g.get("x", W // 2), g.get("y", 700), int(g.get("size", 12))
+        img, got = fit_text(sheet, [(str(g["text"]), g.get("color", "y"))], size, 2 * min(x, W - x) - 24)
+        return img, (x, y), shrunk(f'"{g["text"]}"', size, got)
+    if kind == "chat":
+        t, got = fit_text(sheet, [(str(g["text"]), "w")], 5, W - 60)
+        bar = Image.new("RGBA", (max(t.width + 20, 640), t.height + 6), (0, 0, 0, 128))
+        bar.alpha_composite(t, (10, 3))
+        return bar, (20 + bar.width / 2, g.get("y", 1000) + bar.height / 2), shrunk(f'chat line "{g["text"]}"', 5, got)
+    if kind == "image":
+        x, want = g.get("x", W // 2), int(g.get("width", 400))
+        width = min(want, 2 * min(x, W - x))
+        return picture(here / g["file"], width), (x, g.get("y", 700)), [f'{g["file"]} is wider than the frame, drawn {width} px wide'] if width != want else []
+    if kind == "card":
+        img, notes = card_image(g, sheet, here)
+        return img, (W // 2, g.get("y", 760)), notes
+    if kind not in ("death_screen", "iris", "flash"):
+        sys.exit(f'no graphic kind "{kind}" (text, chat, image, card, death_screen, iris, flash)')
+    return None, None, []
+
+
+def graphic_frames(g, sheet, length, img=None, at=None):
+    """Yield transparent frames at the configured edit frame rate. img, at: what graphic_art() drew, and its middle."""
     from PIL import Image
     kind = g.get("kind", "text")
     n = max(1, int(round(length * FPS)))
-    if kind == "text":
-        img = mc_caption(sheet, [(str(g["text"]), g.get("color", "y"))], int(g.get("size", 12)))
-    elif kind == "chat":
-        t = mc_caption(sheet, [(str(g["text"]), "w")], 5)
-        bar = Image.new("RGBA", (max(t.width + 20, 640), t.height + 6), (0, 0, 0, 128))
-        bar.alpha_composite(t, (10, 3))
+    if kind == "chat":
         fr = Image.new("RGBA", (W, H))
-        fr.alpha_composite(bar, (20, g.get("y", 1000)))
+        fr.alpha_composite(img, (int(at[0] - img.width / 2), int(at[1] - img.height / 2)))
         for _ in range(n):
             yield fr
         return
@@ -500,12 +671,14 @@ def graphic_frames(g, sheet, length):
         u = f / FPS
         if kind not in ("iris", "flash"):
             fr = Image.new("RGBA", (W, H))
-        if kind == "text":            # big text that pops in with an overshoot and pops out at the end
+        if kind in ("text", "image", "card"):   # pops in with an overshoot and pops out at the end (a card stays)
             k = ease_out_back(u / 0.22) if u < 0.22 else (max(0.0, 1 - (u - (length - 0.15)) / 0.15) if u > length - 0.15 else 1.0)
+            if kind == "card" and u >= 0.22:
+                k = 1.0
             if k > 0.02:
-                im = img.resize((max(1, int(img.width * k)), max(1, int(img.height * k))), Image.NEAREST)
-                cx, cy = g.get("x", W // 2), g.get("y", 700)
-                fr.alpha_composite(im, (int(cx - im.width / 2), int(cy - im.height / 2)))
+                im = img if k == 1.0 else img.resize((max(1, int(img.width * k)), max(1, int(img.height * k))), Image.NEAREST)
+                x, y = int(at[0] - im.width / 2), int(at[1] - im.height / 2)
+                fr.alpha_composite(im, (max(0, x), max(0, y)), (max(0, -x), max(0, -y)))   # past the edge: cut, not an error
         elif kind == "death_screen":  # the game's death screen: red fade, "You Died!", the cursor clicks Respawn
             k = min(1.0, u / 0.18)
             grad = Image.new("RGBA", (1, 256))
@@ -541,19 +714,19 @@ def graphic_frames(g, sheet, length):
 
 # ------------------------------------------------------------------ main
 def main():
-    if len(sys.argv) != 2:
+    args = [a for a in sys.argv[1:] if a != "--no-check"]
+    if len(args) != 1:
         sys.exit(__doc__)
-    cfg_path = Path(sys.argv[1]).resolve()
-    cfg = json.load(open(cfg_path))
+    cfg_path = Path(args[0]).resolve()
+    cfg = json.load(open(cfg_path, encoding="utf-8"))
     here = cfg_path.parent
-    voice = here / cfg["voice"]
     out = here / cfg.get("out", "short.mp4")
-    scenes_dir = (here / cfg["scenes"]) if cfg.get("scenes") else ROOT / "out"
     tmp = tempfile.mkdtemp(prefix="edit-")
     try:
-        build(cfg, here, voice, out, scenes_dir, tmp)
+        ok = build(cfg, here, out, tmp, check="--no-check" not in sys.argv)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    sys.exit(0 if ok else 1)
 
 
 def retime(src, speed):
@@ -570,19 +743,88 @@ def retime(src, speed):
     return f"framerate=fps={FPS}:interp_start=0:interp_end=255:scene=100"
 
 
-def build(cfg, here, voice, out, scenes_dir, tmp):
-    from PIL import Image
+class View:
+    """One recorded picture a shot uses: a camera of a scene, or a video file from outside. `raw` is the second of the
+    video its first frame comes from, `ss` the same but never before the video starts."""
+
+    def __init__(self, spec, start, here, scenes_dir, scenes, strict=True):
+        self.scene, self.cam, self.info = None, None, {}
+        if isinstance(spec, dict) and "file" in spec:
+            self.name, self.path = spec["file"], here / spec["file"]
+            if not isinstance(start, (int, float)):
+                sys.exit(f'"start" of {self.name} is seconds into the clip, not "{start}": it has no scene log')
+            self.raw = float(start)
+        else:
+            self.name = spec
+            sc_name, self.cam = spec.split("/", 1)
+            if sc_name not in scenes:
+                f = scenes_dir / sc_name
+                if not (f / "log.json").exists():
+                    sys.exit(f"no recording for scene {sc_name} in {scenes_dir} (run scene.py first)")
+                scenes[sc_name] = Scene(f)
+            self.scene = scenes[sc_name]
+            self.path = self.scene.dir / f"{self.cam}.mp4"
+            self.raw = self.scene.seconds(self.cam, start)
+        self.ss = max(0.0, self.raw)
+        if self.path.exists():
+            self.info = probe(self.path)
+        if self.info.get("video") is None:
+            self.info = {}
+            if strict:
+                sys.exit(f"no video {self.path}" + (" (was the camera exported?)" if self.scene else ""))
+
+    def fit(self, crop=None):
+        """The filter that makes this picture 1080x1920."""
+        if crop not in (None, "menu"):
+            sys.exit(f'no crop "{crop}" (there is "menu")')
+        if crop == "menu":       # the middle of a 1620x2880 first-person export, pixel for pixel: an open chest
+            return f"crop=iw*2/3:ih*2/3:iw/6:ih/6,scale={W}:{H}"
+        if self.scene is None:   # an outside clip: fill the frame, cut what sticks out
+            return f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"
+        c = self.scene.cams.get(self.cam, {})
+        return ("crop=1080:1920:270:960," if c.get("pov") and c.get("width") == 1620 else "") + f"scale={W}:{H}"
+
+
+def views(s, here, scenes_dir, scenes, strict=True):
+    """The pictures of one shot: {"main", "split", "band"} -> View."""
+    out = {"main": View(s["src"], s.get("start", 0), here, scenes_dir, scenes, strict)}
+    for k in ("split", "band"):
+        if s.get(k):
+            v = s[k]
+            v = v if isinstance(v, dict) and "src" in v else {"src": v}
+            if "start" not in v and isinstance(v["src"], dict) != isinstance(s["src"], dict):
+                sys.exit(f'the {k} of the shot at "{s.get("at", 0)}" needs its own "start": seconds of a file and moments of a scene don\'t mix')
+            out[k] = View(v["src"], v.get("start", s.get("start", 0)), here, scenes_dir, scenes, strict)
+    if "band" in out and out["band"].scene is None and out["band"].info and (out["band"].info["w"], out["band"].info["h"]) != (1620, 2880):
+        sys.exit(f'band {out["band"].name}: the HUD is cut out of a 1620x2880 first-person export, this is {out["band"].info["w"]}x{out["band"].info["h"]}')
+    return out
+
+
+def ink(img, x, y):
+    """The box of the visible part of a picture placed at x, y (without the soft halo and empty edges)."""
+    b = img.getchannel("A").point(lambda a: 255 if a > 100 else 0).getbbox() or (0, 0, 0, 0)
+    return [x + b[0], y + b[1], x + b[2], y + b[3]]
+
+
+def prepare(cfg, here, tmp, strict=True):
+    """Everything about the edit that can be known before rendering: the words, the shots with their pictures and times,
+    and every caption, banner and graphic with the box it covers. build() renders it, qc.py checks it.
+    strict=False (a check of a finished video) goes on when a recording is gone."""
     global LANG
     LANG = LANG or cfg.get("lang")
-    # words
-    if cfg.get("words") and (here / cfg["words"]).exists():
-        words = json.load(open(here / cfg["words"]))
+    voice = here / cfg["voice"]
+    words_path = here / (cfg.get("words") or "words.json")
+    notes = []
+    if words_path.exists() and (cfg.get("words") or not strict):
+        words = json.load(open(words_path, encoding="utf-8"))
     else:
         words = whisper_words(voice, tmp)
         if cfg.get("script"):
-            words = fix_spelling(words, (here / cfg["script"]).read_text())
-        json.dump(words, open(here / (cfg.get("words") or "words.json"), "w"), indent=0)
-    total = dur(voice) + float(cfg.get("tail", 0.35))
+            words = fix_spelling(words, (here / cfg["script"]).read_text(encoding="utf-8"))
+        json.dump(words, open(words_path, "w", encoding="utf-8"), indent=0)
+    voice_len = dur(voice)
+    total = voice_len + float(cfg.get("tail", 0.35))
+    scenes_dir = (here / cfg["scenes"]) if cfg.get("scenes") else ROOT / "out"
 
     # shots on the voice clock
     shots = []
@@ -594,28 +836,109 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
         if b["t"] <= a["t"] + 0.2:
             sys.exit(f'shot at "{b.get("at")}" starts before or right on the previous one ({b["t"]:.2f} s vs {a["t"]:.2f} s)')
     scenes = {}
+    for k, s in enumerate(shots):
+        s["d"] = (shots[k + 1]["t"] if k + 1 < len(shots) else total) - s["t"]
+        s["speed"] = float(s.get("speed", 1.0))
+        try:
+            s["views"] = views(s, here, scenes_dir, scenes, strict)
+        except SystemExit as e:
+            if strict:
+                raise
+            s["views"], s["gone"] = {}, str(e)
 
-    def scene(name):
-        if name not in scenes:
-            f = scenes_dir / name
-            if not (f / "log.json").exists():
-                sys.exit(f"no recording for scene {name} in {scenes_dir} (run scene.py first)")
-            scenes[name] = Scene(f)
-        return scenes[name]
+    # captions
+    overlays = []          # {"what", "img", "x", "y", "t0", "t1", "box"}: what's drawn over the picture, bottom one first
+    cc = cfg.get("captions", {})
+    style, keys, ycap, maxw = cc.get("style", "minecraft"), {norm(k): v for k, v in cc.get("keywords", {}).items()}, cc.get("y", 1150), cc.get("max_words", 3)
+    sheet = font_sheet() if style == "minecraft" else None
+    if style == "minecraft" and sheet is None:
+        print("note: Minecraft font not found (start the game once); using plain captions")
+        style = "plain"
+    chunks, cur = [], []
+    for i, w in enumerate(words):
+        cur.append(i)
+        if w["w"][-1] in ".,:;?!" or len(cur) == maxw or i == len(words) - 1:
+            chunks.append(cur)
+            cur = []
+    for ci, ch in enumerate(chunks):
+        t0 = 0.0 if ci == 0 else max(0.0, words[ch[0]]["t0"] - CAP_LEAD)
+        t1 = words[chunks[ci + 1][0]]["t0"] - CAP_LEAD if ci + 1 < len(chunks) else min(total, words[ch[-1]]["t1"] + 0.6)
+        ws = [(tr_upper(re.sub(r"[.,:;?!\"]+$", "", re.sub(r"^[\"']+", "", words[i]["w"]))), keys.get(norm(words[i]["w"]), "w")) for i in ch]
+        text = " ".join(w for w, _ in ws)
+        if style == "minecraft":
+            im = mc_caption(sheet, ws, 7)
+            if im.width > 1000:
+                im, got = fit_text(sheet, ws, 5, W - 24)
+                if got != 5:
+                    notes.append(f'caption "{text}" is too wide, drawn at size {got}: a smaller "max_words" keeps it readable')
+        else:
+            im, size = plain_caption(ws), 78
+            while im.width > W and size > 30:
+                size -= 6
+                im = plain_caption(ws, size)
+        x = (W - im.width) // 2
+        overlays.append({"what": "caption", "text": text, "img": im, "x": x, "y": ycap, "t0": t0, "t1": t1, "box": ink(im, x, ycap)})
+
+    ban = cfg.get("banner")
+    if ban:   # one line on screen from the first frame to the last (a server address, a channel name)
+        if ban.get("image"):
+            from PIL import Image
+            if not (here / ban["image"]).exists():
+                sys.exit(f"banner image not found: {here / ban['image']}")
+            im = Image.open(here / ban["image"]).convert("RGBA")
+            if im.width > W:
+                notes.append(f"banner image is {im.width} px wide, drawn {W} px wide")
+                im = im.resize((W, round(im.height * W / im.width)), Image.LANCZOS)
+        else:
+            want = int(ban.get("size", 6))
+            im, got = fit_text(sheet or font_sheet(), [(str(ban["text"]), ban.get("color", "y"))], want, W - 24)
+            notes += shrunk(f'banner "{ban["text"]}"', want, got)
+        x, y = (W - im.width) // 2, int(ban.get("y", 110))
+        overlays.append({"what": "banner", "text": str(ban.get("text") or ban.get("image")), "img": im, "x": x, "y": y, "t0": 0.0, "t1": total, "box": ink(im, x, y)})
+
+    # graphics: big pop-in text, pictures, the closing card, the death screen, chat lines (drawn in the game's own font)
+    graphics = []
+    for g in cfg.get("graphics", []):
+        sheet = sheet or font_sheet()
+        t0 = float(g["at"]) if isinstance(g["at"], (int, float)) else phrase_time(words, g["at"]) + float(g.get("offset", 0))
+        if "until" in g:
+            t1 = float(g["until"]) if isinstance(g["until"], (int, float)) else phrase_time(words, g["until"]) - CUT_LEAD
+        else:
+            t1 = t0 + float(g["dur"]) if "dur" in g else total if g.get("kind") == "card" else t0 + 2.0
+        img, at, more = graphic_art(g, sheet, here)
+        notes += more
+        o = {"what": g.get("kind", "text"), "text": str(g.get("text", g.get("file", g.get("kind", "")))), "g": g, "img": img, "at": at, "t0": t0, "t1": t1}
+        if img:
+            o["box"] = ink(img, int(at[0] - img.width / 2), int(at[1] - img.height / 2))
+        graphics.append(o)
+    return {"words": words, "words_path": words_path, "voice": voice, "voice_len": voice_len, "total": total, "shots": shots,
+            "overlays": overlays, "graphics": graphics, "notes": notes, "lang": lang()}
+
+
+def build(cfg, here, out, tmp, check=True):
+    """Render the edit. Returns False when the check failed (before rendering: nothing is written but <out>_qc.json)."""
+    from PIL import Image
+    import qc
+    for old in ("_qc.json", "_qc.jpg", "_cuts.png"):      # a sheet or verdict of an earlier render would mislead
+        out.with_name(out.stem + old).unlink(missing_ok=True)
+    e = prepare(cfg, here, tmp)
+    words, total, shots, voice = e["words"], e["total"], e["shots"], e["voice"]
+    for n in e["notes"]:
+        print("note: " + n)
+    sounds = [(sd, find_sound(sd["sound"], here, tmp)) for sd in cfg.get("sounds", [])]   # a wrong name stops here, not after rendering
+    found = None
+    if check:
+        found = qc.before(e)
+        if qc.verdict(found) == "FAIL":
+            qc.report(out, found, "nothing rendered: fix these, or --no-check to render anyway")
+            return False
 
     parts, jobs = [], []
     for k, s in enumerate(shots):
-        d = (shots[k + 1]["t"] if k + 1 < len(shots) else total) - s["t"]
-        sc_name, cam = s["src"].split("/", 1)
-        sc = scene(sc_name)
-        src = sc.dir / f"{cam}.mp4"
-        if not src.exists():
-            sys.exit(f"no video {src} (was the camera exported?)")
-        speed = float(s.get("speed", 1.0))
-        ss = max(0.0, sc.seconds(cam, s.get("start", 0)))
-        pov = sc.cams.get(cam, {}).get("pov", False)
+        d, speed, v = s["d"], s["speed"], s["views"]
+        src, ss = v["main"].path, v["main"].ss
         ins = ["-ss", f"{ss:.3f}", "-t", f"{d * speed + 0.2:.3f}", *MAIN_DECODER, "-i", str(src)]
-        top = ("crop=1080:1920:270:960," if pov and sc.cams.get(cam, {}).get("width") == 1620 else "") + f"scale={W}:{H},setsar=1,setpts=(PTS-STARTPTS)/{speed},{retime(src, speed)}"
+        top = f"{v['main'].fit(s.get('crop'))},setsar=1,setpts=(PTS-STARTPTS)/{speed},{retime(src, speed)}"
         if s.get("whip"):        # the incoming half of the whip: 2 frames of heavy motion blur on the game picture
             top += ",gblur=sigma=55:sigmaV=1.5:enable='lt(t,0.067)'"
         if k + 1 < len(shots) and shots[k + 1].get("whip"):
@@ -623,20 +946,15 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
         fc = f"[0:v]{top}[top]"
         last = "top"
         if s.get("split"):   # two views side by side: the middle half of each
-            sp = s["split"]
-            ssc_name, scam = sp["src"].split("/", 1)
-            ssc = scene(ssc_name)
-            sss = max(0.0, ssc.seconds(scam, sp.get("start", s.get("start", 0))))
-            ins += ["-ss", f"{sss:.3f}", "-t", f"{d * speed + 0.2:.3f}", *MAIN_DECODER, "-i", str(ssc.dir / f"{scam}.mp4")]
+            sv = v["split"]
+            ins += ["-ss", f"{sv.ss:.3f}", "-t", f"{d * speed + 0.2:.3f}", *MAIN_DECODER, "-i", str(sv.path)]
             ni = len([x for x in ins if x == "-i"]) - 1
-            fc += (f";[top]crop=540:1920:270:0[ta];[{ni}:v]scale={W}:{H},setsar=1,setpts=(PTS-STARTPTS)/{speed},{retime(ssc.dir / f'{scam}.mp4', speed)},crop=540:1920:270:0[tb]"
+            fc += (f";[top]crop=540:1920:270:0[ta];[{ni}:v]{sv.fit()},setsar=1,setpts=(PTS-STARTPTS)/{speed},{retime(sv.path, speed)},crop=540:1920:270:0[tb]"
                    f";[ta][tb]hstack=2,drawbox=x=538:y=0:w=4:h=1920:color=white@0.9:t=fill[split]")
             last = "split"
         if s.get("band"):
-            bsc_name, bcam = s["band"].split("/", 1)
-            bsc = scene(bsc_name)
-            bss = max(0.0, bsc.seconds(bcam, s.get("start", 0)))
-            ins += ["-ss", f"{bss:.3f}", "-t", f"{d * speed + 0.2:.3f}", "-threads:v", "2", "-i", str(bsc.dir / f"{bcam}.mp4")]
+            bv = v["band"]
+            ins += ["-ss", f"{bv.ss:.3f}", "-t", f"{d * speed + 0.2:.3f}", "-threads:v", "2", "-i", str(bv.path)]
             # the real HUD from a 1620x2880 first-person export (HUD at 5x): hearts, XP bar and level, hotbar; doubled
             bi = len([x for x in ins if x == "-i"]) - 1
             fc += (f";[{bi}:v]crop=540:210:330:2670,scale=1080:420:flags=neighbor,setpts=(PTS-STARTPTS)/{speed}[band]"
@@ -654,13 +972,14 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
             post.append(f"zoompan=z='{z}':x='iw/2-(iw/zoom/2){sx}':y='ih/2-(ih/zoom/2){sy}':d=1:s={W}x{H}:fps={FPS}")
         if s.get("grade"):
             post.append(s["grade"])
-        fc += f";[{last}]{','.join(post)}[vo];[0:a]atempo={max(0.5, speed)},aresample=48000,apad[ao]"
+        sound = f"[0:a]atempo={max(0.5, speed)},aresample=48000,apad" if v["main"].info["audio"] else "anullsrc=r=48000:cl=stereo"
+        fc += f";[{last}]{','.join(post)}[vo];{sound}[ao]"
         p = Path(tmp) / f"s{k:02d}.mp4"
         jobs.append(([*ins, "-filter_complex", fc, "-map", "[vo]", "-map", "[ao]", "-t", f"{d:.3f}"],
                      ["-c:a", "aac", "-ar", "48000", "-ac", "2", str(p)]))
         parts.append(p)
-        print(f"shot {k + 1}: {s['t']:6.2f}-{s['t'] + d:6.2f} s  {s['src']} from {ss:.2f} s"
-              + (f" + HUD {s['band']}" if s.get('band') else "") + (" whip" if s.get('whip') else "") + (f" x{speed}" if speed != 1 else ""))
+        print(f"shot {k + 1}: {s['t']:6.2f}-{s['t'] + d:6.2f} s  {v['main'].name} from {ss:.2f} s"
+              + (f" + HUD {v['band'].name}" if s.get('band') else "") + (" whip" if s.get('whip') else "") + (f" x{speed}" if speed != 1 else ""))
     encoder = encode_batch(jobs, NVENC)
     lst = Path(tmp) / "list.txt"
     # forward slashes (ffmpeg takes them on Windows too) and ' escaped, so any folder name works in the list
@@ -674,50 +993,12 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
         for bt in bursts:
             layers.append((bmov, max(0.0, bt - 2 / FPS), "0:0:eof_action=pass"))
 
-    # captions
-    cc = cfg.get("captions", {})
-    style, keys, ycap, maxw = cc.get("style", "minecraft"), {norm(k): v for k, v in cc.get("keywords", {}).items()}, cc.get("y", 1150), cc.get("max_words", 3)
-    sheet = font_sheet() if style == "minecraft" else None
-    if style == "minecraft" and sheet is None:
-        print("note: Minecraft font not found (start the game once); using plain captions")
-        style = "plain"
-    chunks, cur = [], []
-    for i, w in enumerate(words):
-        cur.append(i)
-        if w["w"][-1] in ".,:;?!" or len(cur) == maxw or i == len(words) - 1:
-            chunks.append(cur)
-            cur = []
-    for ci, ch in enumerate(chunks):
-        t0 = 0.0 if ci == 0 else max(0.0, words[ch[0]]["t0"] - CAP_LEAD)
-        t1 = words[chunks[ci + 1][0]]["t0"] - CAP_LEAD if ci + 1 < len(chunks) else min(total, words[ch[-1]]["t1"] + 0.6)
-        ws = [(tr_upper(re.sub(r"[.,:;?!\"]+$", "", re.sub(r"^[\"']+", "", words[i]["w"]))), keys.get(norm(words[i]["w"]), "w")) for i in ch]
-        if style == "minecraft":
-            im = mc_caption(sheet, ws, 7)
-            if im.width > 1000:
-                im = mc_caption(sheet, ws, 5)
-        else:
-            im = plain_caption(ws)
-        p = Path(tmp) / f"c{ci:03d}.png"
-        im.save(p)
-        layers.append((p, None, f"x=(W-w)/2:y={ycap}:enable='between(t,{t0:.3f},{t1:.3f})'"))
+    for i, o in enumerate(e["overlays"]):    # captions and the banner
+        p = Path(tmp) / f"c{i:03d}.png"
+        o["img"].save(p)
+        when = "" if o["what"] == "banner" else f":enable='between(t,{o['t0']:.3f},{o['t1']:.3f})'"
+        layers.append((p, None, f"x={o['x']}:y={o['y']}{when}"))
 
-    ban = cfg.get("banner")
-    if ban:   # one line on screen from the first frame to the last (a server address, a channel name)
-        if ban.get("image"):
-            p = here / ban["image"]
-        else:
-            im = mc_caption(sheet or font_sheet(), [(str(ban["text"]), ban.get("color", "y"))], int(ban.get("size", 6)))
-            p = Path(tmp) / "banner.png"
-            im.save(p)
-        if not p.exists():
-            sys.exit(f"banner image not found: {p}")
-        q = Path(tmp) / "banner_in.png"
-        if p != q:
-            shutil.copy(p, q)
-        layers.append((q, None, f"x=(W-w)/2:y={int(ban.get('y', 110))}"))
-
-    # graphics: big pop-in text, the death screen, chat lines (drawn in the game's own font)
-    gfx = cfg.get("graphics", [])
     # where the edit moves the picture on purpose (cuts, whips, bursts, shakes, punches, iris/flash): written next to
     # the Short as <out>_fx.json so tools/check_smooth.py doesn't report those as jumpy motion
     fx_windows = []
@@ -730,22 +1011,16 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
             fx_windows.append([round(s["t"] + float(st), 3), round(s["t"] + float(st) + 0.9, 3), "shake"])
         for pt in s.get("punch", []):
             fx_windows.append([round(s["t"] + float(pt), 3), round(s["t"] + float(pt) + 0.6, 3), "punch"])
-    if gfx:
-        if sheet is None:
-            sheet = font_sheet()
-        for gi, g in enumerate(gfx):
-            t0 = float(g["at"]) if isinstance(g["at"], (int, float)) else phrase_time(words, g["at"]) + float(g.get("offset", 0))
-            if "until" in g:
-                t1 = float(g["until"]) if isinstance(g["until"], (int, float)) else phrase_time(words, g["until"]) - CUT_LEAD
-            else:
-                t1 = t0 + float(g.get("dur", 2.0))
-            mov = write_overlay(Path(tmp) / f"g{gi}.mov", graphic_frames(g, sheet, t1 - t0))
-            layers.append((mov, t0, "0:0:eof_action=pass"))
-            if g.get("kind") == "death_screen" and g.get("click", True):
-                cfg.setdefault("sounds", []).append({"at": t0 + 0.58, "sound": "click", "vol": 0.9})
-            if g.get("kind") in ("iris", "flash", "death_screen"):   # whole-picture effects: the smoothness check skips them
-                fx_windows.append([round(t0, 3), round(t1, 3), g["kind"]])
-            print(f"graphic {gi + 1}: {g.get('kind', 'text')} {t0:.2f}-{t1:.2f} s")
+    sheet = font_sheet() if e["graphics"] else None
+    for gi, o in enumerate(e["graphics"]):
+        g, t0, t1 = o["g"], o["t0"], o["t1"]
+        mov = write_overlay(Path(tmp) / f"g{gi}.mov", graphic_frames(g, sheet, t1 - t0, o["img"], o["at"]))
+        layers.append((mov, t0, "0:0:eof_action=pass"))
+        if g.get("kind") == "death_screen" and g.get("click", True):
+            sounds.append(({"at": t0 + 0.58, "sound": "click", "vol": 0.9}, find_sound("click", here, tmp)))
+        if g.get("kind") in ("iris", "flash", "death_screen"):   # whole-picture effects: the smoothness check skips them
+            fx_windows.append([round(t0, 3), round(t1, 3), g["kind"]])
+        print(f"graphic {gi + 1}: {g.get('kind', 'text')} {t0:.2f}-{t1:.2f} s")
 
     cur_v = composite(joined, layers, tmp, encoder)
 
@@ -768,17 +1043,11 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
             place(whoosh, s["t"] - 0.22, 0.9)
         if s.get("burst"):
             place(pop, s["t"] - 0.02, 1.2)
-    named = {"whoosh": lambda: whoosh, "pop": lambda: pop, "click": lambda: game_sound("random/click", tmp),
-             "levelup": lambda: game_sound("random/levelup", tmp), "orb": lambda: game_sound("random/orb", tmp),
-             "hit": lambda: game_sound("damage/hit1", tmp), "explode": lambda: game_sound("random/explode1", tmp)}
-    for sd in cfg.get("sounds", []):
-        at = sd["at"]
-        t = float(at) if isinstance(at, (int, float)) else phrase_time(words, at)
-        src = named[sd["sound"]]() if sd["sound"] in named else here / sd["sound"]
-        if src is None or not Path(src).exists():
-            print(f"note: sound {sd['sound']} not found, skipped")
+    for sd, src in sounds:
+        if src is None:
             continue
-        place(src, t + float(sd.get("offset", 0)), float(sd.get("vol", 1.0)))
+        t = float(sd["at"]) if isinstance(sd["at"], (int, float)) else phrase_time(words, sd["at"])
+        place({"whoosh": whoosh, "pop": pop}.get(src, src), t + float(sd.get("offset", 0)), float(sd.get("vol", 1.0)))
     gdb = float(cfg.get("game_audio_db", -14))
     ins = ["-i", str(cur_v), "-i", str(voice)] + sum((["-i", str(p)] for p in fx), [])
     n = 2 + len(fx)
@@ -802,7 +1071,12 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
     run([*FFMPEG, *ins, "-filter_complex", ";".join(fl), "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac",
          "-ar", "48000", "-b:a", "192k", "-t", f"{total:.3f}", "-movflags", "+faststart", str(out)])
 
-    # a frame just after every cut, to check before anyone watches it
+    out.with_name(out.stem + "_fx.json").write_text(json.dumps({"skip": fx_windows}, indent=0), encoding="utf-8")
+    if check:
+        found = qc.after(out, e, found, FPS)
+        qc.report(out, found)
+        return qc.verdict(found) != "FAIL"
+    # not checked: a frame just after every cut, to look at before anyone watches it
     ims = []
     for k, s in enumerate(shots):
         p = Path(tmp) / f"k{k}.png"
@@ -813,12 +1087,9 @@ def build(cfg, here, voice, out, scenes_dir, tmp):
     for i, im in enumerate(ims):
         sheet_img.paste(im, ((i % cols) * 216, (i // cols) * 384))
     sheet_path = out.with_name(out.stem + "_cuts.png")
-    out.with_name(out.stem + "_fx.json").write_text(json.dumps({"skip": fx_windows}, indent=0))
     sheet_img.save(sheet_path)
-    lufs = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(out), "-vn", "-af", "ebur128", "-f", "null", "-"],
-                          capture_output=True, text=True).stderr
-    m = re.findall(r"I:\s+(-?[\d.]+) LUFS", lufs)
-    print(f"wrote {out}: {dur(out):.2f} s, {len(shots)} shots, {m[-1] if m else '?'} LUFS; frames at each cut: {sheet_path}")
+    print(f"wrote {out}: {dur(out):.2f} s, {len(shots)} shots, NOT CHECKED (--no-check); frames at each cut: {sheet_path}")
+    return True
 
 
 if __name__ == "__main__":

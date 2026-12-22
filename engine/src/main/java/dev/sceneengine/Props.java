@@ -253,7 +253,7 @@ final class Props {
 	/** Keeps the prop at its target (+ "at" as an offset) and fills {y} {x} {z} {hp} in a label from the target. */
 	static void follow(MinecraftServer s, Prop p) {
 		net.minecraft.world.entity.Entity e = p.follow.equals("player")
-			? (s.getPlayerList().getPlayers().isEmpty() ? null : s.getPlayerList().getPlayers().get(0))
+			? Director.mainPlayer(s)
 			: Specials.targets(Director.level(s), p.follow).stream().findFirst().orElse(null);
 		if (e == null) return;
 		Director.cmdAbs(s, String.format(Locale.ROOT, "tp @e[tag=%s,limit=1] %.3f %.3f %.3f", p.tag(), e.getX() + p.at[0], e.getY() + p.at[1], e.getZ() + p.at[2]));

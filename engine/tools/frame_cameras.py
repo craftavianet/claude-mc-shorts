@@ -6,8 +6,8 @@ A plan camera can say WHAT to film instead of WHERE the camera goes:
   {"name": "two_shot", "from": 0, "to": 80,
    "frame": {"subjects": ["player", "creeper#1"], "size": "full", "angle": [30, 60], "height": 12}}
 
-  subjects  "player", a watched entity from the log ("creeper#1", or "creeper" = the first one), or a point [x, y, z]
-            (stage coordinates). Every subject is kept fully in frame for the whole shot.
+  subjects  "player", a cast member's id, a watched entity from the log ("creeper#1", or "creeper" = the first one), or
+            a point [x, y, z] (stage coordinates). Every subject is kept fully in frame for the whole shot.
   size      "wide" (lots of room), "full" (whole bodies, the default), "medium" (waist up), "close" (head and
             shoulders). Or "margin": 1.3 for a custom fit (1 = touching the frame edges).
   angle     where the camera stands, in degrees, around the subjects. Measured from the player's facing at the start
@@ -16,6 +16,10 @@ A plan camera can say WHAT to film instead of WHERE the camera goes:
             over the shot (an orbit).
   height    camera elevation in degrees above the subjects (default 10). A pair eases too (a crane).
   scale     {"zombie#1": 2.5}: a subject made bigger than normal (its scale attribute), so the camera leaves room.
+            Only for old recordings: the log now has every subject's real size.
+  still     true: one fixed position that fits the subjects over the whole from/to range, for a fight or a winner shot
+            (a camera that follows a fight lurches). It stays at least 6 blocks away, further for big mobs. Of an
+            angle or height pair it takes the middle.
   fov       on the camera, as usual (default 60). Narrower = flatter, more "telephoto".
   smooth    ticks of smoothing on the subjects' movement (default 6), so the camera glides instead of jittering.
 
@@ -52,18 +56,29 @@ def smoothstep(u):
     return u * u * (3 - 2 * u)
 
 
-class Track:
-    """Positions of one subject per scene tick, stage-relative, with its height and width."""
+LIMBS = 0.15   # legs, arms and heads swing this far out of the game's own box around a mob
+STILL_MIN = 6.0   # a still camera never stands closer than this...
+STILL_BODIES = 2.5   # ...or than this many times the biggest subject's height or width
 
-    def __init__(self, rows, cols, origin, kind, scale=1.0):
+
+class Track:
+    """Positions of one subject per scene tick, stage-relative, with its height and (half) width. `size` is the logged
+    [width, height]; older logs don't have it, then the tables above and the plan's "scale" are used."""
+
+    def __init__(self, rows, cols, origin, kind, scale=None, size=None):
         ix, iy, iz = cols.index("x"), cols.index("y"), cols.index("z")
         self.byt = {r[0]: [r[ix] - origin[0], r[iy] - origin[1], r[iz] - origin[2]] for r in rows}
         self.ts = sorted(self.byt)
         base = kind.split(":")[-1].split("#")[0]
-        if base not in HEIGHTS:
+        if base not in HEIGHTS and not size:
             print(f'note: no size known for "{base}", using 1 block: set "scale" on the frame if it is cut off', file=sys.stderr)
-        self.h = HEIGHTS.get(base, 1.0) * scale
-        self.w = WIDTHS.get(base, 0.45) * scale
+        self.h = HEIGHTS.get(base, 1.0) * (scale or 1.0)
+        self.w = WIDTHS.get(base, 0.45) * (scale or 1.0)
+        if size:
+            grown = float(size[1]) / HEIGHTS[base] if base in HEIGHTS else 1.0     # its real scale; WIDTHS knows the wide movers
+            w = max(float(size[0]) / 2 + LIMBS * grown, WIDTHS.get(base, 0) * grown)
+            # "scale" next to a logged size: it grows during the scene, so leave room for the bigger of the two
+            self.h, self.w = (max(self.h, float(size[1])), max(self.w, w)) if scale else (float(size[1]), w)
 
     def at(self, t):
         if not self.ts:
@@ -107,12 +122,15 @@ def tracks_for(subjects, log, scales=None):
             out.append(Track(pl["rows"], pl["columns"], origin, "player"))
         else:
             ents = log.get("entities", {})
-            key = s if s in ents else next((k for k in ents if k.split("#")[0] == s.replace("minecraft:", "")), None)
+            kind = s.replace("minecraft:", "")
+            key = s if s in ents else next((k for k in ents if k.split("#")[0] == kind),
+                                           next((k for k, e in ents.items() if e.get("type", "").replace("minecraft:", "") == kind), None))
             if key is None:
-                raise SystemExit(f'frame subject "{s}" isn\'t in the log: add its type to the plan\'s "watch" list '
-                                 f'(logged: {", ".join(ents) or "nothing"})')
+                raise SystemExit(f'frame subject "{s}" isn\'t in the log: add its type to the plan\'s "watch" list, or its id to '
+                                 f'"cast" (logged: {", ".join(ents) or "nothing"})')
             e = ents[key]
-            out.append(Track(e["rows"], e["columns"], origin, key, float(scales.get(s, scales.get(key, 1.0)))))
+            scale = scales.get(s, scales.get(key))
+            out.append(Track(e["rows"], e["columns"], origin, e.get("type", key), float(scale) if scale else None, e.get("size")))
     return out
 
 
@@ -144,7 +162,7 @@ def fit(points, c, az, el, fov, aspect, margin, dmin=2.0):
         dr = sum(q[i] * r[i] for i in range(3))
         du = sum(q[i] * u[i] for i in range(3))
         df = sum(q[i] * f[i] for i in range(3))
-        need = max(need, abs(dr) * margin / th + df, abs(du) * margin / tv + df)
+        need = max(need, abs(dr) * margin / th - df, abs(du) * margin / tv - df)   # - df: further back needs less room
     return d, need
 
 
@@ -155,6 +173,22 @@ def glide(xs, k):
     top = [max(xs[max(0, i - k):i + k + 1]) for i in range(n)]
     pad = [top[0]] * k + top + [top[-1]] * k
     return [sum(pad[i:i + 2 * k + 1]) / (2 * k + 1) for i in range(n)]
+
+
+def still(tracks, ts, az, el, fov, aspect, band, margin):
+    """One eye and one look point that keep every subject in frame at all of these ticks."""
+    lo, hi = band
+    pts = [[p[0] + dx, p[1] + y * tr.h, p[2] + dz] for tr in tracks for p in map(tr.raw, ts) for y in (lo, hi)
+           for dx, dz in ((tr.w, 0), (-tr.w, 0), (0, tr.w), (0, -tr.w))]
+    look = [(min(p[i] for p in pts) + max(p[i] for p in pts)) / 2 for i in range(3)]
+    away = max([STILL_MIN] + [STILL_BODIES * max(tr.h, 2 * tr.w) for tr in tracks])
+    # "never closer than" counts from the subjects, not from the middle of the place they move around in
+    a = math.radians(az)
+    front = max((p[0] - look[0]) * math.cos(a) + (p[2] - look[2]) * math.sin(a) for p in pts)
+    d, need = fit(pts, look, az, el, fov, aspect, margin, away + max(0.0, front))
+    eye = [look[i] + d[i] * need for i in range(3)]
+    eye[1] = max(eye[1], min(p[1] for tr in tracks for p in map(tr.raw, ts)) + 0.4)
+    return eye, look
 
 
 def pair(v, default):
@@ -179,6 +213,12 @@ def resolve(cam, plan, log):
     t1 = int(cam.get("to", plan.get("length", 100)))
     relative = fr.get("around", "player") == "player"
     base_az = player_facing_az(log, t0) if relative else 0.0
+    out = {k: v for k, v in cam.items() if k not in ("frame", "pos", "look", "keys")}
+    if fr.get("still"):
+        eye, look = still(tracks, range(t0, t1 + 1), base_az + (a0 + a1) / 2, (e0 + e1) / 2, fov, width / height, (lo, hi), margin)
+        key = {"pos": [round(v, 3) for v in eye], "look": [round(v, 3) for v in look], "fov": round(fov, 2)}
+        out["keys"] = [{"t": t0, **key}, {"t": t1, **key}]
+        return out
     shots = []
     step = 2
     ts = list(range(t0, t1, step)) + [t1]
@@ -204,7 +244,6 @@ def resolve(cam, plan, log):
         eye = [look[i] + d[i] * need for i in range(3)]
         eye[1] = max(eye[1], floor + 0.4)
         keys.append({"t": t, "pos": [round(v, 3) for v in eye], "look": [round(v, 3) for v in look], "fov": round(fov, 2)})
-    out = {k: v for k, v in cam.items() if k not in ("frame", "pos", "look", "keys")}
     out["keys"] = keys
     return out
 

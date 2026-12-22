@@ -278,7 +278,7 @@ Flashback's editor file; that needs the replay to have been opened in Flashback 
 editor file when a replay closes), and is not wired into this engine yet.
 
 ## Limits in v0.1
-- One player (the recording player). Other "people" would need extra entities (e.g. mannequins).
+- One filmed player (the recording player, the one a `pov` camera looks through). More players who act are the `cast`; `people` are dolls that stand and pose.
 - Flat world only. Build a set with `setup` commands (`fill`, `setblock`, `place template`).
 - Actions are timed or triggered by events; there is no "if/else" yet.
 - Fixed export cameras only.
@@ -498,3 +498,158 @@ Made after a study of @enclippych's handmade props. Every field is documented at
 Test sets: `plans/kit/make.py` writes `kit_rig.json` (house tips into the ground, house splits, log frame folds, wall
 bursts), `kit_props.json` (score bar + cut, clock, slot board, pole, a soil chunk lifting out and going back) and
 `kit_wave.json` (the wave).
+
+## v0.5 additions: real maps, a cast, menus, checks (2026-12-22)
+
+The engine needs Flashback 0.50.0; `scene.py setup` replaces an older one and keeps the old jar in `run/mods-old`. Replays recorded with 0.43 should still export, but their `pov` cameras have no menus and an empty hotbar.
+
+### Runs with several plans
+```
+python3 tools/scene.py run a.json b.json --resume        # only what is missing or older than its plan
+python3 tools/scene.py run a.json --export --cameras hook,wide
+python3 tools/scene.py run a.json --export --edit ../short/edit.json   # only the cameras and moments that edit uses
+```
+
+- **Several plans in one command:** all of them are recorded first (without shaders), then all are exported, so the game restarts for shaders once and not per plan.
+- **Checks run in the background:** the still frames and the smoothness check run while the game films the next plan. Their results come at the end, with a table of every plan. `--no-check` and `--no-frames` leave them out.
+- **`out/run_status.json`** holds the state of every plan and is written after each step.
+- **A crash or hang during an export** restarts the game once and exports only the cameras that are still missing. If that fails too, the finished videos are kept, the plan is marked `FAILED` and the next one goes on.
+- **Videos are moved** from `run/scene-engine/out/<name>/` to `out/<name>/`. The replay and the log stay in both places.
+- **`problems`** from `log.json` are printed right after recording.
+
+### Filming in a copy of a real map
+`"stage": {"type": "world", "save": "../maps/castle", "at": [120, 64, -340]}` films in a copy of a real map.
+
+| field | meaning |
+|---|---|
+| `save` | the save folder (with `level.dat`), absolute or relative to the plan; it is only read, never opened or changed |
+| `at` | required: `[x, z]`, or `[x, y, z]` to stand on the first floor below y |
+| `dimension` | `overworld` (default), `nether` or `end` |
+| `keepEntities` | `true` (default) keeps the map's own mobs, item frames and armour stands |
+| `regions` | a number of chunks, `true` (16) or `false`: copy only the chunks within that distance of `at`. Without it, saves over 300 MB are cut to 16 chunks and smaller ones are copied whole |
+
+Every take gets a fresh copy in `run/saves/scene-world-<plan name>`, deleted after the recording. Both save layouts work (`region/` and `dimensions/minecraft/overworld/region/`).
+
+- Nothing is flattened or cleared. The map's mobs, paintings and item frames stay; `"keepEntities": false` removes them.
+- Natural spawns are switched off, time and weather are set as on every stage, and the player starts with an empty inventory.
+- A map from an older version is upgraded in the copy, without asking.
+- If the map can't be opened (data packs that don't load, a newer version), the run fails and says why.
+- `"world"`, the save the engine works in, must start with `scene-` and hold only letters, digits, `_` and `-`. Any other name is refused, so the engine can never touch a save you keep.
+
+### Cast: more players
+
+```jsonc
+"cast": [
+  {"id": "red", "name": "Red", "skin": "red.png", "slim": false, "team": "red",
+   "pos": [-7, 0, 0], "face": [0, 0, 0],          // or "yaw": 90
+   "gear": {"mainhand": "iron_sword", "chest": {"id": "leather_chestplate", "color": "#ED192A"}},
+   "health": 20, "nametag": false},
+  {"id": "blue", "name": "Blue", "team": "blue", "pos": [7, 0, 0], "yaw": 90, "gear": {"mainhand": "stone_sword"}}
+],
+"actions": [
+  {"t": 5, "who": "red", "do": "walk", "to": [-2, 0, 0], "id": "red_in"},
+  {"after": "red_in.arrived", "who": "red", "do": "duel", "with": "blue", "winner": "red", "until": 280, "id": "fight"}
+]
+```
+
+Cast members are real players without a client: they walk, jump, fall, get hit and are recorded like anyone on a server. An action with `"who"` is theirs; without it (or with `"player"`) it is the main player's.
+
+| action | what it does |
+|---|---|
+| `walk`, `sprint` | `"to"`, optional `"speed"`, `"within"`, `"look"`, as for the main player. Steps up one block; a higher wall stops them |
+| `stop` | stops walking and leaves a duel |
+| `look` | `"at": [x, y, z]`, `"entity"`: a cast id, `"player"`, a label like `"zombie#1"` or a type; or `"yaw"` / `"pitch"` |
+| `jump`, `sneak` (`"on": false` ends it), `swing` | |
+| `attack` | `"target"`: a cast id, a label, a type or `"player"`. A real hit at a hit's real reach (3 blocks, `"range"`); a miss is `<id>.miss` and a problem |
+| `duel` | `"with"`: the opponent. Both circle, hop and hit until one is dead or scene tick `"until"`. `"winner"` can't be killed. `"knockback"` (default 0.5, 1 = the game's own) and `"radius"` (default 3) keep them in the picture. Logs `<id>.end` with the winner |
+
+- **Gear** goes by slot: `head`, `chest`, `legs`, `feet`, `mainhand`, `offhand`. Items can have components, as in `/give`: `"iron_sword[enchantments={sharpness:3}]"`.
+- **How long a duel lasts** depends on weapons, armour and `"health"` (1 to 1024). Members don't heal between hits.
+- **Skins** go by name, so names must differ (1 to 16 characters, not `Actor`). Without a skin each member gets a different one of the game's own; `"slim": true` picks thin arms.
+- **Commands:** `@a` in a plan is the main player only, unless it has a position filter such as `distance=`. A member is `@e[tag=<id>]`.
+- `!walkmob`, `!path`, `!face`, `!pose`, `!fight`, a prop's `"follow"`, frame cameras, and the main player's `look` and `attack` take a cast id too.
+- **Log:** every member is in `entities` under its id, with `<id>.hurt` {amount, by} and `<id>.death` {by}. An action without an `"id"` is logged as `<who>.<do>`.
+- A dead member drops its gear, disappears after a second and doesn't come back.
+
+### Menus
+
+For a `"pov": true` camera, which shows what the player sees, including open menus and the mouse. Needs Flashback 0.50 or newer.
+
+| action | what it does |
+|---|---|
+| `{"do": "open", "at": [x, y, z]}` | turn to a block (chest, furnace, crafting table ...) and right-click it |
+| `{"do": "inventory"}` | open the player's inventory (survival) |
+| `{"do": "hover", "slot": n}` | glide the mouse to a slot; `"ticks"` sets how long it takes |
+| `{"do": "click", "slot": n, "button": 0, "shift": false}` | click a slot (button 1 = right click, shift = quick move) |
+| `{"do": "close"}` | close the menu |
+| `{"do": "command", "cmd": "..."}` | run a command as the player, `~ ~ ~` being where they stand |
+
+Menu actions run one after another: a click waits until the mouse has arrived. Slots are numbered as in the game: in a single chest 0-26 is the chest, 27-53 the inventory and 54-62 the hotbar; in the inventory screen 9-35 is the inventory and 36-44 the hotbar.
+
+### Frame cameras, fights and the log
+- Subjects can also be cast members, by id.
+- Sizes come from the log (`type`, `size`); `"scale"` is only needed for recordings made before the log had them.
+- `"still": true` gives one fixed position that keeps the subjects in frame over the whole `from`/`to` range, at least 6 blocks away and further for big mobs. Use it for fights and winner shots, where a following camera lurches.
+- `!fight <A> <B>`: two sides fight until one is gone, then `fight.end` is logged with the winner. Works for mobs that wouldn't by themselves: a Warden doesn't dig away, piglins and hoglins don't turn into zombies. Wakes `NoAI` mobs.
+- Every entry in `entities` has `type` ("zombie"), `size` ([width, height] in blocks) and an `hp` column (always the last one; look columns up by name).
+- Events `<label>.hurt` {amount, by} and `<label>.death` {by} for every watched entity, and `player.hurt` / `player.death` for the filmed player. `zombie.hurt` and `zombie.death` work in `after` for the first zombie it happens to.
+- `problems` lists what the plan asked for and didn't get: commands that failed, triggers that never fired, walks that never arrived, attacks that missed, menus that didn't open. An empty list is what you want.
+
+### The edit and its check (`tools/edit.py`, `tools/qc.py`)
+`python3 tools/edit.py edit.json` cuts the Short and checks it twice. All fields are explained at the top of `edit.py`.
+
+**Before rendering** it stops (exit code 1, nothing rendered) if a shot, split or band has too little video, if a thing in a shot's `"shows"` isn't in the picture, or if a text sticks out of the frame. The message says what to change, e.g. `extend the camera's "to" by 8 ticks (to 108) and export it again, or start 0.34 s earlier`.
+
+**After rendering** it measures the file: size, fps, picture and sound equally long, held or black pictures, silence inside the speech, loudness (-14 LUFS) and peak.
+
+| Output | What it is |
+|---|---|
+| `<out>_qc.jpg` | 3 frames of every shot with its time, the words spoken and the verdict; flagged shots have a border |
+| `<out>_qc.json` | the same as data |
+| last line | `QC PASS`, `QC WARN` or `QC FAIL` (exit code 1) |
+
+- `--no-check` skips it all and writes `<out>_cuts.png` (a frame at each cut) instead.
+- `python3 tools/qc.py video.mp4 [edit.json]` checks a finished video again. Without an edit.json it checks the file only.
+- `"shows": ["zombie#1", "player"]` on a shot: logged labels, a type (`"zombie"` = any of them) or a cast id. Without it, mob names in the voice are looked for and only warned about; `[]` turns that off.
+- It works from the log, so it can't see walls in front of a subject, blocks, items or text props. Look at the sheet.
+
+Other shot and graphic fields:
+- `"src": {"file": "clip.mp4"}`: a video from outside, beside edit.json, `"start"` in seconds. Any size; it's cut to 9:16.
+- `"crop": "menu"`: fills the frame with the open menu of a `pov` export.
+- `{"kind": "image", "file": "logo.png"}` and `{"kind": "card", "lines": ["PLAY NOW", "play.example.net"], "image": "logo.png"}`.
+- `"sounds"` take any sound of the game by name (`"entity.ravager.roar"`, `"mc:random/levelup"`) or a file. Music and records are refused.
+
+### What worked: `tools/results.py`
+
+Keeps a ledger of your finished Shorts and compares each one with your own channel, so the next topics come from your numbers.
+
+```
+python3 tools/results.py add ../my-short/edit.json --format mechanic --topic creeper --title "How far to run from a creeper"
+python3 tools/results.py import posts.csv      # the numbers of published posts, at day 3 and again at day 7
+python3 tools/results.py report --lang en      # per format and topic; --out report.md also writes it to a file
+python3 tools/results.py next --count 10       # a mix for the next batch
+```
+
+The ledger is one JSON line per video, at `--ledger`, else the `SCENE_LEDGER` variable, else `./results/ledger.jsonl` of the folder you run it from. It holds your own numbers, so the tool refuses to write it into this repository unless git ignores that path.
+
+`import` reads a CSV with a header line (comma or semicolon) or JSON (a list, or `{"rows": [...]}`), one row per published post:
+
+| Column | |
+|---|---|
+| `network`, `channel`, `title`, `published`, `views` | needed; `published` is `2026-03-01` or `2026-03-01T17:00` |
+| `url`, `id` | match a row to its video (else the title does) |
+| `watch`, `skip`, `comments`, `likes`, `shares` | average seconds watched, % swiped away, counts |
+| `format`, `topic`, `hook`, `length` | for videos that were never added with `add` |
+
+A post is judged by its views divided by the median of what the same channel published on the same network within 14 days of it (`--window`). Average watch time is stored but never ranked. Counted apart and never scored: posts younger than 3 days, posts the network never showed (under 5% of the channel's better posts), reposts, and channels with under 8 other posts or a median under 100 views.
+
+| Verdict | When |
+|---|---|
+| SCALE | 5 or more videos, median at least 2x the channel |
+| STOP | 10 or more videos, median at or below the channel's (up to 1.1x) |
+| keep | 10 or more videos, in between |
+| test | everything else: film up to 5 before deciding |
+
+`--network` and `--channel` (can be given several times) narrow `report` and `next`; `--lang tr` (default) or `en` sets the language of the output.
+
+Test plans: `plans/cast_test.json`, `plans/menu_test.json`, `plans/fight_test.json`.

@@ -27,7 +27,9 @@
   event early) went from ~45% to ~80% of viewers staying. The first second decides the video.
 
 ### Pace and length
-- **3.8-4.0 words a second.** 50 s ≈ 200 words, 30 s ≈ 115 words. Slower reads as boring on Shorts.
+- **English: 3.8-4.0 words a second.** 50 s ≈ 200 words, 30 s ≈ 115 words. Slower reads as boring on Shorts.
+- **Turkish: about 2.2 words a second** (longer words, same speed of speech): 20 s ≈ 45 words, 30 s ≈ 65. The word counts
+  below are English; roughly halve them.
 - A single fact needs 80-95 words (~25 s). A myth or a story needs 100-200. Past ~95 words, every sentence needs a
   new picture.
 - One idea per sentence. Short sentences. A list of three can go fast (one shot per item).
@@ -64,6 +66,8 @@
 - Myth bust: "You think X." → "Actually Y." → proof → the twist.
 
 ## Part 3: Proofread (after `scripts/check_script.py` passes)
+`python3 scripts/check_script.py script.txt --lang tr` (the default) or `--lang en`. In Turkish it also prints every sentence
+with a number or a word like "en", "hiç", "tek", "sadece": each needs its source in `2-facts.md`. It can't tell if it's true.
 Check by hand:
 1. **No two sentences in a row start with the same word**, and crutch words ("But", "So", "Now", "secretly",
    "actually") appear at most once or twice in the whole script.

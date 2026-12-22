@@ -6,6 +6,15 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.AlertScreen;
+import net.minecraft.client.gui.screens.BackupConfirmScreen;
+import net.minecraft.client.gui.screens.ConfirmScreen;
+import net.minecraft.client.gui.screens.DatapackLoadFailureScreen;
+import net.minecraft.client.gui.screens.DisconnectedScreen;
+import net.minecraft.client.gui.screens.FileFixerAbortedScreen;
+import net.minecraft.client.gui.screens.NoticeWithLinkScreen;
+import net.minecraft.client.gui.screens.RecoverWorldDataScreen;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
 import net.minecraft.client.gui.screens.worldselection.PresetEditor;
@@ -13,10 +22,14 @@ import net.minecraft.client.gui.screens.worldselection.WorldCreationUiState;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.CommonComponents;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.gamerules.GameRules;
@@ -59,11 +72,17 @@ final class Director {
 	static volatile double[] origin = null;          // stage origin in world coordinates (set on the server)
 	private static final Map<String, Integer> FIRST = new ConcurrentHashMap<>();
 	private static final List<JsonObject> EVENT_LOG = java.util.Collections.synchronizedList(new ArrayList<>());
+	/** What went wrong, for log.json: each text once, with the scene tick it first happened at (-1 = while staging). */
+	private static final Map<String, Integer> PROBLEMS = new LinkedHashMap<>();
+	private static volatile String stageError = null;   // server -> client: staging failed, end the run
 
 	// ---- client state ---------------------------------------------------------------------------------------------
 	private static int menuTicks = 0, ticks = -1, recStartedAt = -1, doneAt = -1, stagedAt = -1;
 	private static Integer savedFps = null;
 	private static boolean worldRequested = false, worldConfigured = false, staged = false, quitting = false;
+	private static Screen lastScreen = null;   // "world" stage: the screen in the way, and since when
+	private static int screenTicks = 0, titleTicks = 0;
+	private static int chunksSeen = -1, chunksSteady = 0;
 
 	static boolean watchMode = false;   // runs plans from the inbox folder instead of quitting the game when done
 
@@ -71,6 +90,8 @@ final class Director {
 		plan = p; mode = m; out = o; flashback = fb;
 		Props.reset(p);
 		Specials.reset();
+		Cast.reset();
+		SkinBook.reset();
 		WorldRules.apply(p.worldRules);
 	}
 
@@ -79,16 +100,20 @@ final class Director {
 		plan = p; mode = m; out = o;
 		sceneRequested = false; sceneDone = false; serverT = -1; recTick = -1; origin = null;
 		FIRST.clear(); EVENT_LOG.clear();
+		synchronized (PROBLEMS) { PROBLEMS.clear(); }
+		stageError = null; lastScreen = null; screenTicks = 0; titleTicks = 0; chunksSeen = -1; chunksSteady = 0;
 		menuTicks = 0; ticks = -1; recStartedAt = -1; doneAt = -1; stagedAt = -1; savedFps = null;
 		worldRequested = false; worldConfigured = false; staged = false; quitting = false;
 		sceneT = 0; settle = 0;
 		synchronized (PLAYER_ROWS) { while (!PLAYER_ROWS.isEmpty()) PLAYER_ROWS.remove(0); }
 		synchronized (ENTITY_LOGS) { ENTITY_LOGS.clear(); }
-		LABELS.clear(); LAST_DIR.clear(); TYPE_COUNT.clear(); GONE.clear();
+		LABELS.clear(); LAST_DIR.clear(); TYPE_COUNT.clear(); GONE.clear(); LAST_HP.clear();
 		Actor.reset();
 		Exporter.reset();
 		Props.reset(p);
 		Specials.reset();
+		Cast.reset();
+		SkinBook.reset();
 		WorldRules.apply(p.worldRules);
 	}
 
@@ -107,6 +132,12 @@ final class Director {
 		});
 		EVENT_LOG.add(e);
 		SceneEngine.LOG.info("SceneEngine: t={} rec={} {}{}", t, recTick, name, extra == null ? "" : " " + extra);
+	}
+
+	/** Something the plan asked for didn't work. Goes to the game log and, once per text, into log.json's "problems". */
+	static void problem(String what) {
+		SceneEngine.LOG.warn("SceneEngine: problem: {}", what);
+		synchronized (PROBLEMS) { PROBLEMS.putIfAbsent(what, sceneRequested ? Math.max(0, serverT) : -1); }
 	}
 
 	// =================================================================================================================
@@ -131,6 +162,15 @@ final class Director {
 			worldRequested = true;
 			if (mode.equals("export")) { Exporter.open(); return; }
 			Path dir = mc.getLevelSource().getLevelPath(plan.world);
+			if (plan.stageType.equals("world")) {   // the copy scene.py made: opened as it is, never deleted or created here
+				if (!Files.isRegularFile(dir.resolve("level.dat"))) {
+					quit(mc, "failed: there is no copy of the map at saves/" + plan.world + " (tools/scene.py makes it from stage.save)");
+					return;
+				}
+				SceneEngine.LOG.info("SceneEngine: opening the map copy '{}'", plan.world);
+				mc.createWorldOpenFlows().openWorld(plan.world, () -> SceneEngine.LOG.warn("SceneEngine: opening '{}' was cancelled", plan.world));
+				return;
+			}
 			if (Files.exists(dir)) {
 				try (Stream<Path> s = Files.walk(dir)) {
 					s.sorted(Comparator.reverseOrder()).forEach(f -> f.toFile().delete());
@@ -139,6 +179,7 @@ final class Director {
 			}
 			CreateWorldScreen.openFresh(mc, () -> mc.gui.setScreen(new TitleScreen()));
 		}
+		if (worldRequested && mode.equals("record") && plan.stageType.equals("world")) { passScreens(mc); return; }
 		if (mc.gui.screen() instanceof CreateWorldScreen cws && menuTicks % 20 == 0) {
 			WorldCreationUiState ui = cws.getUiState();
 			if (!worldConfigured) {
@@ -175,31 +216,86 @@ final class Director {
 		}
 	}
 
+	/** Opening a map can stop at a question. Go on without a backup (it's only a copy) and after an upgrade; anything
+	 *  that means the map can't load ends the run with the screen's own words. */
+	private static void passScreens(Minecraft mc) {
+		Screen sc = mc.gui.screen();
+		if (sc != lastScreen) { lastScreen = sc; screenTicks = 0; return; }
+		if (sc == null || ++screenTicks != 5) {   // a moment for the screen to build its buttons, then once
+			// back at the title screen without a world: the game gave up on it (locked, or the server failed to start)
+			if (sc instanceof TitleScreen && ++titleTicks > 100) quit(mc, "failed: the map copy '" + plan.world + "' didn't open (the reason is in the game log)");
+			return;
+		}
+		String title = sc.getTitle().getString();
+		if (sc instanceof BackupConfirmScreen) {
+			SceneEngine.LOG.info("SceneEngine: '{}': going on without a backup, this is a copy", title);
+			press(sc, Component.translatable("selectWorld.backupJoinSkipButton"));
+		} else if (sc instanceof ConfirmScreen) {   // upgraded, low disk space, or the map's resource pack didn't load
+			SceneEngine.LOG.info("SceneEngine: '{}': going on", title);
+			if (!press(sc, CommonComponents.GUI_YES, CommonComponents.GUI_CONTINUE, CommonComponents.GUI_PROCEED))
+				quit(mc, "failed: the map copy stopped at \"" + title + "\"");
+		} else if (sc instanceof DatapackLoadFailureScreen || sc instanceof AlertScreen || sc instanceof RecoverWorldDataScreen
+				|| sc instanceof FileFixerAbortedScreen || sc instanceof NoticeWithLinkScreen || sc instanceof DisconnectedScreen) {
+			String why = sc instanceof DatapackLoadFailureScreen ? "its data packs don't load in this Minecraft version (remove them from a copy of the map, or update them)"
+				: "\"" + sc.getNarrationMessage().getString().replace('\n', ' ') + "\"";
+			press(sc, CommonComponents.GUI_BACK, CommonComponents.GUI_TO_TITLE, CommonComponents.GUI_CANCEL, CommonComponents.GUI_OK);   // lets go of the save
+			mc.gui.setScreen(new TitleScreen());
+			quit(mc, "failed: the map copy '" + plan.world + "' can't be opened: " + why);
+		}
+	}
+
+	/** Presses the first button that carries one of these texts. */
+	private static boolean press(Screen sc, Component... texts) {
+		for (Component t : texts) for (var c : sc.children())
+			if (c instanceof Button b && b.getMessage().getString().equals(t.getString())) { b.onPress(null); return true; }
+		return false;
+	}
+
+	/** A real map takes longer to reach the client than a flat one: true once no new chunk has come in for a second and
+	 *  all of them are drawn (or after 20 seconds). The replay starts from what the client has by then. */
+	private static boolean mapLoaded(Minecraft mc) {
+		int n = mc.level.getChunkSource().getLoadedChunksCount();
+		chunksSteady = n == chunksSeen ? chunksSteady + 1 : 0;
+		chunksSeen = n;
+		return chunksSteady >= 20 && mc.levelRenderer.hasRenderedAllSections() || ticks >= stagedAt + plan.warmup + 400;
+	}
+
 	private static final int STAGE_AT = 20;
 
 	private static void recordTick(Minecraft mc) {
 		MinecraftServer server = mc.getSingleplayerServer();
 		if (server == null) return;
+		if (stageError != null) { quit(mc, "error: staging failed: " + stageError); return; }
+		if (ticks < STAGE_AT && plan.stageType.equals("world")) {
+			if (ticks == 1) server.execute(() -> noSpawns(server));   // at once: a map keeps its own game rules, and mobs would spawn before the stage is set
+			if (ticks % 8 == 5 && mc.player.isDeadOrDying()) mc.player.respawn();   // the map was saved with a dead player
+		}
 		if (ticks == STAGE_AT) {
 			UUID id = mc.player.getUUID();
-			server.execute(() -> stage(server, server.getPlayerList().getPlayer(id)));
+			server.execute(() -> {
+				try { stage(server, server.getPlayerList().getPlayer(id)); }
+				catch (Exception e) { SceneEngine.LOG.error("SceneEngine: staging failed", e); stageError = e.toString(); }
+			});
 		}
 		if (!staged && origin != null) {
 			staged = true;
 			stagedAt = ticks;
 			Actor.install(mc);
 		}
-		if (staged && ticks == stagedAt + plan.warmup) {   // counted from when staging finished (a natural world can take 15 s)
+		if (staged && recStartedAt < 0 && ticks >= stagedAt + plan.warmup   // counted from when staging finished (a natural world can take 15 s)
+				&& (!plan.stageType.equals("world") || mapLoaded(mc))) {
 			recStartedAt = ticks;
 			savedFps = mc.options.framerateLimit().get();
-			mc.options.framerateLimit().set(30);   // frees CPU for the server thread; the replay is unaffected
+			// a low frame rate frees CPU for the server thread. Flashback samples the player's own movement once per frame
+			// (60 a second at most), and only a first-person camera shows the difference
+			mc.options.framerateLimit().set(plan.cameras.stream().anyMatch(c -> c.pov) ? 60 : 30);
 			if (flashback) FlashbackBridge.startRecording();
 			SceneEngine.LOG.info("SceneEngine: recording started{}", flashback ? "" : " (no Flashback: log only)");
 		}
 		if (recStartedAt >= 0) recTick = ticks - recStartedAt;
 		if (recStartedAt >= 0 && recTick == plan.lead) sceneRequested = true;
 		if (staged && ticks >= stagedAt + 10) Actor.tick(mc);   // +10: the teleport has reached the client
-		if (sceneDone && doneAt < 0) { doneAt = ticks; Actor.release(mc); }
+		if (sceneDone && doneAt < 0) { doneAt = ticks; Actor.finish(); Actor.release(mc); }
 		if (doneAt >= 0 && ticks == doneAt + plan.tail) {
 			if (flashback) FlashbackBridge.finishRecording();
 			if (savedFps != null) mc.options.framerateLimit().set(savedFps);
@@ -249,9 +345,9 @@ final class Director {
 	static void cmd(MinecraftServer s, String c) {
 		if (c.startsWith("!")) {   // a scene special (Specials.java)
 			try {
-				if (!Specials.run(s, Math.max(0, sceneT), c.substring(1))) SceneEngine.LOG.warn("SceneEngine: unknown special '{}'", c);
+				if (!Specials.run(s, Math.max(0, sceneT), c.substring(1))) problem("unknown special '" + c + "'");
 			} catch (Exception e) {
-				SceneEngine.LOG.warn("SceneEngine: special failed: '{}': {}", c, e.toString());
+				problem("special failed: '" + c + "': " + e);
 			}
 			return;
 		}
@@ -259,6 +355,19 @@ final class Director {
 		String in = dimId() == null ? "" : "in " + dimId() + " ";
 		execute(s, o == null ? (in.isEmpty() ? c : "execute " + in + "run " + c)
 			: String.format(Locale.ROOT, "execute %spositioned %.3f %.3f %.3f run %s", in, o[0], o[1], o[2], c), c);
+	}
+
+	/** A command typed by the main player: "~ ~ ~" is where they stand, "@s" is them. Allowed everything, no chat reply. */
+	static void cmdAsPlayer(MinecraftServer s, String c) {
+		ServerPlayer p = mainPlayer(s);
+		if (p != null) execute(s, p.createCommandSourceStack().withPermission(net.minecraft.server.permissions.LevelBasedPermissionSet.OWNER).withSuppressedOutput(), c, c, false);
+	}
+
+	/** The player being filmed: the world's owner, however many others are in the player list. */
+	static ServerPlayer mainPlayer(MinecraftServer s) {
+		var all = s.getPlayerList().getPlayers();
+		for (ServerPlayer p : all) if (s.isSingleplayerOwner(p.nameAndId())) return p;
+		return all.isEmpty() ? null : all.get(0);
 	}
 
 	/** The plan's dimension as a command id ("minecraft:the_nether"), or null for the overworld. */
@@ -279,9 +388,35 @@ final class Director {
 
 	static String labelOf(Entity e) { return LABELS.get(e.getUUID()); }
 
+	/** The entity a plan means by a cast id or a label, or null if the name is neither. Works on both threads: an entity
+	 *  has the same UUID on the client. */
+	static UUID uuidOf(String name) {
+		for (Plan.CastMember c : plan.cast) if (c.id.equals(name)) return c.uuid;
+		for (var en : LABELS.entrySet()) if (en.getValue().equals(name)) return en.getKey();
+		return null;
+	}
+
 	private static void execute(MinecraftServer s, String full, String c) {
+		execute(s, s.createCommandSourceStack().withSuppressedOutput(), full, c, false);
+	}
+
+	/** The engine's own clean-up, which often finds nothing to clean ("already set", "no items were found"). */
+	private static void quiet(MinecraftServer s, String c) {
+		execute(s, s.createCommandSourceStack().withSuppressedOutput(), dimId() == null ? c : "execute in " + dimId() + " run " + c, c, true);
+	}
+
+	/** Clearing what isn't there (kill, clear, fill with air) is how plans tidy up, not a mistake. Goes by the message's
+	 *  key: its text is in the game's language. */
+	private static boolean harmless(String c, Exception e) {
+		if (!(e instanceof com.mojang.brigadier.exceptions.CommandSyntaxException x && x.getRawMessage() instanceof Component m
+			&& m.getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents tc)) return false;
+		String k = tc.getKey();
+		return k.equals("argument.entity.notfound.entity") && c.startsWith("kill ") || k.startsWith("clear.failed")
+			|| k.startsWith("commands.effect.clear") || k.equals("commands.gamerule.not_set") || k.equals("commands.setblock.failed") || k.equals("commands.fill.failed") && c.matches("fill .* (minecraft:)?air( .*)?");
+	}
+
+	private static void execute(MinecraftServer s, net.minecraft.commands.CommandSourceStack src, String full, String c, boolean quiet) {
 		try {
-			var src = s.createCommandSourceStack().withSuppressedOutput();
 			var parsed = s.getCommands().getDispatcher().parse(full, src);
 			if (parsed.getReader().canRead()) {
 				var errs = parsed.getExceptions();
@@ -289,14 +424,27 @@ final class Director {
 					+ (errs.isEmpty() ? "" : ": " + errs.values().iterator().next().getMessage()));
 			}
 			int r = s.getCommands().getDispatcher().execute(parsed);
-			if (r == 0 && !c.startsWith("gamerule") && !c.startsWith("gamemode") && !c.startsWith("tick")) SceneEngine.LOG.warn("SceneEngine: command had no effect: {}", c);   // gamerule x false returns 0
+			// 0 is worth a line in the game log but isn't a problem: "gamerule x false", "scoreboard ... set 0" and an "execute if"
+			// that isn't true yet all return it
+			if (r == 0 && !quiet && !c.startsWith("gamerule") && !c.startsWith("gamemode") && !c.startsWith("tick")) SceneEngine.LOG.warn("SceneEngine: command had no effect: {}", c);
 		} catch (Exception e) {
-			SceneEngine.LOG.warn("SceneEngine: command failed: '{}': {}", c, e.getMessage());
+			if (quiet) return;
+			if (harmless(c, e)) SceneEngine.LOG.info("SceneEngine: nothing to do: '{}': {}", c, e.getMessage());
+			else problem("command failed: '" + c + "': " + e.getMessage());
 		}
+	}
+
+	/** Only what the plan summons (and, in a map, what lives there already) is in the scene. A new world gets this from
+	 *  the create-world screen; a map comes with its own rules. */
+	private static void noSpawns(MinecraftServer s) {
+		for (String r : new String[]{"spawn_mobs", "spawn_monsters", "spawn_patrols", "spawn_phantoms", "spawn_wandering_traders", "spawn_wardens"})
+			quiet(s, "gamerule " + r + " false");
 	}
 
 	private static void stage(MinecraftServer s, ServerPlayer sp) {
 		ServerLevel lvl = level(s);
+		boolean map = plan.stageType.equals("world");
+		if (map && dimId() != null && !lvl.dimension().identifier().toString().equals(dimId())) throw new IllegalStateException("this map has no " + dimId());
 		boolean nether = plan.dimension.equals("nether");
 		int ax = 0, az = 0;
 		if (plan.at != null) { ax = plan.at[0]; az = plan.at[1]; }
@@ -304,35 +452,48 @@ final class Director {
 			int[] spot = findPlains(lvl);
 			ax = spot[0]; az = spot[1];
 		}
-		for (int cx = -5; cx <= 5; cx++) for (int cz = -5; cz <= 5; cz++) lvl.getChunk((ax >> 4) + cx, (az >> 4) + cz);
+		int near = map ? 8 : 5;   // a real map is filmed with its surroundings
+		for (int cx = -near; cx <= near; cx++) for (int cz = -near; cz <= near; cz++) lvl.getChunk((ax >> 4) + cx, (az >> 4) + cz);
+		// a map's mobs come off the disk a moment after their chunk: without this the kill below runs before they exist
+		if (map && !plan.keepEntities) lvl.waitForEntities(new net.minecraft.world.level.ChunkPos(ax >> 4, az >> 4), near);
 		// the Nether has a bedrock roof, so its "highest block" is the roof: search down from under it for a floor instead
 		int ground = plan.atY != null ? floorBelow(lvl, ax, plan.atY, az)
 			: nether ? floorBelow(lvl, ax, 120, az) : lvl.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, ax, az);
 		// the grass platform is for the overworld surface only: never in the Nether or the End, or under a given floor height
 		if (plan.stageType.equals("natural") && plan.level != null && plan.dimension.equals("overworld") && plan.atY == null)
 			ground = levelBox(lvl, ax, az, ground);
+		double floor = map ? floorTop(lvl, ax, plan.atY != null ? plan.atY : ground, az) : ground;
+		if (map && plan.atY == null && floor < ground - 3) floor = ground;   // water, or branches low over the ground: not the cave or sea floor below
 		origin = null;   // engine defaults run unpositioned
 		s.tickRateManager().setTickRate(20f);   // normal speed until a "slow" window (and after a run that stopped inside one)
 		rateNow = 20f;
+		if (map) noSpawns(s);
 		for (String c : new String[]{"time set 1000", "gamerule advance_time false", "gamerule advance_weather false", "weather clear",
-				"difficulty normal", "kill @e[type=!player]", "clear @a", "effect clear @a"})
-			cmd(s, c);
+				"difficulty normal", "clear @a", "effect clear @a"})
+			quiet(s, c);
+		if (!plan.keepEntities) quiet(s, "kill @e[type=!player]");
+		if (map) {   // the save's player comes with a past: a seat, levels, wounds
+			sp.stopRiding();
+			sp.setExperienceLevels(0); sp.setExperiencePoints(0);
+			sp.setHealth(sp.getMaxHealth());
+		}
 		cmd(s, "gamemode " + plan.gamemode + " @a");
 		if (plan.protect) {
 			cmd(s, "effect give @a resistance infinite 4 true");
 			cmd(s, "effect give @a saturation infinite 0 true");
 		}
-		double[] o = {ax + 0.5, ground, az + 0.5};
+		double[] o = {ax + 0.5, floor, az + 0.5};
 		origin = o;
 		double px = o[0] + plan.playerPos[0], py = o[1] + plan.playerPos[1], pz = o[2] + plan.playerPos[2];
 		float yaw = plan.playerYaw != null ? plan.playerYaw : 0f;
 		if (plan.playerFace != null)
 			yaw = (float) Math.toDegrees(Math.atan2(-(o[0] + plan.playerFace[0] - px), o[2] + plan.playerFace[2] - pz));
 		sp.teleportTo(lvl, px, py, pz, Set.of(), yaw, plan.playerPitch, false);
+		Cast.stage(s, lvl);
 		for (String c : plan.setup) cmd(s, c);
 		// hold every mob on its mark until t = 0 (players are never frozen by /tick freeze)
 		if (plan.freeze) cmd(s, "tick freeze");
-		SceneEngine.LOG.info("SceneEngine: staged at origin {} {} {} (ground y {}), player at {} {} {}", o[0], o[1], o[2], ground, px, py, pz);
+		SceneEngine.LOG.info("SceneEngine: staged at origin {} {} {} (ground y {}), player at {} {} {}", o[0], o[1], o[2], floor, px, py, pz);
 	}
 
 	/** Natural stage: raise the plan's box to one flat grass level (the highest ground in it, so it's a low platform,
@@ -384,6 +545,23 @@ final class Director {
 		return y0;
 	}
 
+	/** Standing height in a real map: the top of the first thing with a surface at or below y0 that has room for a player
+	 *  above it. Maps are full of floors that aren't whole blocks (carpet, slabs, paths), so this goes by the block's
+	 *  shape. A nearly full block (a path, farmland) counts as full, or "~ ~ ~" would be the floor block itself. */
+	private static double floorTop(ServerLevel lvl, int x, int y0, int z) {
+		var m = new net.minecraft.core.BlockPos.MutableBlockPos();
+		for (int y = y0; y > lvl.getMinY(); y--) {
+			var shape = lvl.getBlockState(m.set(x, y, z)).getCollisionShape(lvl, m);
+			if (shape.isEmpty()) continue;
+			boolean room = lvl.getBlockState(m.set(x, y + 1, z)).getCollisionShape(lvl, m).isEmpty()
+				&& lvl.getBlockState(m.set(x, y + 2, z)).getCollisionShape(lvl, m).isEmpty();
+			double top = shape.max(net.minecraft.core.Direction.Axis.Y);
+			if (room) return y + (top > 0.8 && top < 1 ? 1 : top);
+		}
+		problem("stage: no floor found under " + x + " " + y0 + " " + z + ", standing at y " + y0);
+		return y0;
+	}
+
 	private static int[] findPlains(ServerLevel lvl) {
 		var gen = lvl.getChunkSource().getGenerator();
 		var rs = lvl.getChunkSource().randomState();
@@ -420,11 +598,12 @@ final class Director {
 
 	// ---- the log ---------------------------------------------------------------------------------------------------
 	private static final JsonArray PLAYER_ROWS = new JsonArray();
-	private static final Map<UUID, String> LABELS = new HashMap<>();
+	private static final Map<UUID, String> LABELS = new ConcurrentHashMap<>();
 	private static final Map<String, JsonObject> ENTITY_LOGS = new LinkedHashMap<>();
 	private static final Map<UUID, Integer> LAST_DIR = new HashMap<>();
 	private static final java.util.Set<UUID> GONE = new java.util.HashSet<>();
 	private static final Map<String, Integer> TYPE_COUNT = new HashMap<>();
+	private static final Map<UUID, Float> LAST_HP = new HashMap<>();
 
 	static double r3(double v) { return Math.round(v * 1000.0) / 1000.0; }
 
@@ -433,6 +612,7 @@ final class Director {
 		// settle: unfreeze, then give the server a second before t = 0 (the first ticks after the start often lag and
 		// then catch up in a burst, which shows as fast/slow motion in the replay)
 		if (settle < SETTLE) {
+			if (settle == 0) Specials.keepWardensUp(s);
 			if (settle == 0 && plan.freeze) cmd(s, "tick unfreeze");
 			settle++;
 			return;
@@ -443,7 +623,8 @@ final class Director {
 		runEvents(s, t);
 		Props.tick(s, t);
 		Specials.tick(s, t);
-		ServerPlayer sp = s.getPlayerList().getPlayers().isEmpty() ? null : s.getPlayerList().getPlayers().get(0);
+		Cast.tick(s, t);
+		ServerPlayer sp = mainPlayer(s);
 		if (sp != null) {
 			JsonArray row = new JsonArray();
 			row.add(t); row.add(recTick);
@@ -460,6 +641,8 @@ final class Director {
 		sceneT++;
 		if (t >= plan.length) {
 			if (rateNow != 20f) { setRate(s, 20f); event("rate", t, Map.of("rate", 20f)); }
+			Specials.finish();
+			Cast.finish();
 			event("end", t, null); sceneDone = true;
 		}
 	}
@@ -483,46 +666,20 @@ final class Director {
 
 	/** Logs every watched entity's position each tick (plus creeper fuse state), and names the moments that matter. */
 	private static void watch(ServerLevel lvl, ServerPlayer sp, int t) {
-		if (plan.watch.isEmpty()) return;
 		Set<UUID> seen = new java.util.HashSet<>();
-		for (Entity e : lvl.getAllEntities()) {
+		if (!plan.watch.isEmpty()) for (Entity e : lvl.getAllEntities()) {
 			String type = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString();
-			if (!plan.watch.contains(type) || !e.isAlive()) continue;
-			seen.add(e.getUUID());
-			String label = LABELS.computeIfAbsent(e.getUUID(), u -> {
+			if (!plan.watch.contains(type) || !e.isAlive() || e instanceof Cast.Member) continue;
+			String label = labelOf(e);
+			if (label == null) {
 				String shortType = type.substring(type.indexOf(':') + 1);
-				int n = TYPE_COUNT.merge(shortType, 1, Integer::sum);
-				String l = shortType + "#" + n;
-				JsonObject lg = new JsonObject();
-				lg.addProperty("type", type);
-				JsonArray cols = new JsonArray();
-				for (String c : e instanceof Creeper ? new String[]{"t", "rec", "x", "y", "z", "dist", "swell", "swellDir"} : new String[]{"t", "rec", "x", "y", "z", "dist"}) cols.add(c);
-				lg.add("columns", cols);
-				lg.add("rows", new JsonArray());
-				ENTITY_LOGS.put(l, lg);
-				event(l + ".appear", t, Map.of("x", r3(e.getX()), "y", r3(e.getY()), "z", r3(e.getZ())));
-				return l;
-			});
-			double dist = Math.sqrt(e.distanceToSqr(sp));
-			JsonArray row = new JsonArray();
-			row.add(t); row.add(recTick); row.add(r3(e.getX())); row.add(r3(e.getY())); row.add(r3(e.getZ())); row.add(r3(dist));
-			if (e instanceof Creeper c) {
-				row.add(r3(c.getSwelling(1f)));
-				int dir = c.getSwellDir();
-				row.add(dir);
-				Integer last = LAST_DIR.put(e.getUUID(), dir);
-				String shortType = label.substring(0, label.indexOf('#'));
-				if (last != null && last <= 0 && dir > 0) {
-					event(label + ".swell_start", t, Map.of("dist", r3(dist)));
-					FIRST.putIfAbsent(shortType + ".swell_start", t);
-				}
-				if (last != null && last > 0 && dir <= 0) {
-					event(label + ".swell_stop", t, Map.of("dist", r3(dist), "swell", r3(c.getSwelling(1f))));
-					FIRST.putIfAbsent(shortType + ".swell_stop", t);
-				}
+				label = shortType + "#" + TYPE_COUNT.merge(shortType, 1, Integer::sum);
+				track(e, label, t);
 			}
-			synchronized (ENTITY_LOGS) { ENTITY_LOGS.get(label).getAsJsonArray("rows").add(row); }
+			seen.add(e.getUUID());
+			logRow(e, label, sp, t);
 		}
+		Cast.log(sp, t, seen);
 		for (var en : LABELS.entrySet()) {
 			if (!seen.contains(en.getKey()) && !GONE.contains(en.getKey())) {
 				JsonArray rows = ENTITY_LOGS.get(en.getValue()).getAsJsonArray("rows");
@@ -534,6 +691,118 @@ final class Director {
 				}
 			}
 		}
+	}
+
+	/** Starts logging an entity under a label ("zombie#1", or a cast member's id). From then on logRow() adds its rows, and
+	 *  its .hurt and .death events are logged by themselves. */
+	static void track(Entity e, String label, int t) {
+		LABELS.put(e.getUUID(), label);
+		JsonObject lg = new JsonObject();
+		lg.addProperty("type", shortType(e));
+		lg.add("size", size(e));
+		JsonArray cols = new JsonArray();
+		for (String c : e instanceof Creeper ? new String[]{"t", "rec", "x", "y", "z", "dist", "swell", "swellDir", "hp"} : new String[]{"t", "rec", "x", "y", "z", "dist", "hp"}) cols.add(c);
+		lg.add("columns", cols);
+		lg.add("rows", new JsonArray());
+		synchronized (ENTITY_LOGS) { ENTITY_LOGS.put(label, lg); }
+		event(label + ".appear", t, Map.of("x", r3(e.getX()), "y", r3(e.getY()), "z", r3(e.getZ())));
+	}
+
+	/** One tick of a tracked entity. "hp" is always the last column (null for things without health). */
+	static void logRow(Entity e, String label, ServerPlayer sp, int t) {
+		double dist = Math.sqrt(e.distanceToSqr(sp));
+		JsonArray row = new JsonArray();
+		row.add(t); row.add(recTick); row.add(r3(e.getX())); row.add(r3(e.getY())); row.add(r3(e.getZ())); row.add(r3(dist));
+		if (e instanceof Creeper c) {
+			row.add(r3(c.getSwelling(1f)));
+			int dir = c.getSwellDir();
+			row.add(dir);
+			Integer last = LAST_DIR.put(e.getUUID(), dir);
+			if (last != null && last <= 0 && dir > 0) {
+				event(label + ".swell_start", t, Map.of("dist", r3(dist)));
+				FIRST.putIfAbsent("creeper.swell_start", t);
+			}
+			if (last != null && last > 0 && dir <= 0) {
+				event(label + ".swell_stop", t, Map.of("dist", r3(dist), "swell", r3(c.getSwelling(1f))));
+				FIRST.putIfAbsent("creeper.swell_stop", t);
+			}
+		}
+		if (e instanceof LivingEntity le) { row.add(r3(le.getHealth())); LAST_HP.put(e.getUUID(), le.getHealth()); }
+		else row.add(com.google.gson.JsonNull.INSTANCE);
+		synchronized (ENTITY_LOGS) {
+			JsonObject lg = ENTITY_LOGS.get(label);
+			lg.getAsJsonArray("rows").add(row);
+			JsonArray was = lg.getAsJsonArray("size"), now = size(e);   // it can grow (a slime, a scale attribute): keep the largest
+			if (now.get(1).getAsDouble() > was.get(1).getAsDouble()) lg.add("size", now);
+		}
+	}
+
+	static String shortType(Entity e) { return BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath(); }
+
+	/** [width, height] of the real bounding box in blocks, scale included. */
+	private static JsonArray size(Entity e) {
+		JsonArray a = new JsonArray();
+		a.add(r3(e.getBoundingBox().getXsize())); a.add(r3(e.getBoundingBox().getYsize()));
+		return a;
+	}
+
+	private static boolean sceneRunning() {
+		return plan != null && "record".equals(mode) && sceneRequested && !sceneDone && settle >= SETTLE && origin != null;
+	}
+
+	/** Who did it: a label, "player" for the filmed player, a type for anything unwatched, else the damage's own name ("fall"). */
+	private static String by(DamageSource src) {
+		Entity a = src.getEntity();
+		if (a == null) return src.getMsgId();
+		String l = labelOf(a);
+		return l != null ? l : shortType(a);
+	}
+
+	/** The name an entity's events are logged under: its label, "player" for the filmed player, null if nobody asked. */
+	private static String nameOf(LivingEntity e) {
+		String l = labelOf(e);
+		return l != null ? l : e instanceof ServerPlayer p && p == mainPlayer(p.level().getServer()) ? "player" : null;
+	}
+
+	/** Fabric calls this for every hit that hurts but doesn't kill. */
+	static void onHurt(LivingEntity e, DamageSource src, float amount) {
+		if (!sceneRunning() || amount <= 0 || e.level().isClientSide()) return;
+		String n = nameOf(e);
+		if (n == null) return;
+		named(e, n, ".hurt", Map.of("amount", r3(amount), "by", by(src)));
+		LAST_HP.put(e.getUUID(), e.getHealth());
+	}
+
+	/** The hit that kills: Fabric reports only the death, so the last hurt (all the health that was left) is logged here too. */
+	static void onDeath(LivingEntity e, DamageSource src) {
+		if (!sceneRunning() || e.level().isClientSide()) return;
+		String n = nameOf(e);
+		if (n == null) return;
+		Float hp = LAST_HP.get(e.getUUID());
+		if (hp != null && hp > 0) named(e, n, ".hurt", Map.of("amount", r3(hp), "by", by(src)));
+		named(e, n, ".death", Map.of("by", by(src)));
+	}
+
+	/** Logs "zombie#1.hurt", and lets "zombie.hurt" trigger things too: the first zombie it happens to. */
+	private static void named(LivingEntity e, String name, String what, Map<String, Object> extra) {
+		event(name + what, sceneT, extra);
+		if (name.contains("#")) FIRST.putIfAbsent(name.substring(0, name.indexOf('#')) + what, sceneT);
+	}
+
+	/** Everything in the plan that waited for a moment that never came. */
+	private static void neverFired() {
+		for (Plan.Event ev : plan.events) if (ev.nextRun < 0) never("event '" + (ev.id != null ? ev.id : ev.cmds.get(0)) + "'", ev);
+		for (Plan.Action a : plan.actions) if (!a.started) never("action '" + (a.id != null ? a.id : a.kind) + "'" + (a.who != null ? " of " + a.who : ""), a);
+		for (Props.Prop p : Props.PROPS) {
+			if (p.inAt < 0) never("prop '" + p.id + "'", p.in);
+			else if (p.out != null && p.outAt < 0 && p.out.due() < 0) never("prop '" + p.id + "' (out)", p.out);
+		}
+	}
+
+	private static void never(String what, Plan.When w) {
+		int due = w.due();
+		problem(what + " never happened: " + (due < 0 ? "its trigger '" + w.after + "' never fired"
+			: due <= plan.length ? "it was due at t = " + due : "it was due at t = " + due + ", after the scene's end (" + plan.length + ")"));
 	}
 
 	/** Write log.json: player rows, watched entities, events, and the numbers needed to line the replay up. */
@@ -561,6 +830,10 @@ final class Director {
 			JsonArray evs = new JsonArray();
 			synchronized (EVENT_LOG) { for (JsonObject e : EVENT_LOG) evs.add(e); }
 			root.add("events", evs);
+			neverFired();
+			JsonArray probs = new JsonArray();
+			synchronized (PROBLEMS) { PROBLEMS.forEach((k, at) -> probs.add((at < 0 ? "staging" : "t = " + at) + ": " + k)); }
+			root.add("problems", probs);
 			Files.writeString(out.resolve("log.json"), new GsonBuilder().create().toJson(root));
 			SceneEngine.LOG.info("SceneEngine: log written to {}", out.resolve("log.json"));
 		} catch (Exception e) {

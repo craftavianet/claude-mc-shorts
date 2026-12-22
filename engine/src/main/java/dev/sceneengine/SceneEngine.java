@@ -2,6 +2,7 @@ package dev.sceneengine;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
@@ -44,6 +45,8 @@ public final class SceneEngine implements ClientModInitializer {
 		MacAwake.begin();
 		ClientTickEvents.END_CLIENT_TICK.register(SceneEngine::prepareGame);
 		ClientTickEvents.END_CLIENT_TICK.register(InputLock::tick);    // keyboard and mouse off while filming
+		ServerLivingEntityEvents.AFTER_DAMAGE.register((e, src, base, taken, blocked) -> Director.onHurt(e, src, taken));
+		ServerLivingEntityEvents.AFTER_DEATH.register(Director::onDeath);
 		String planPath = System.getProperty("scene.plan");
 		if (planPath == null || planPath.isBlank()) {
 			// watch-folder mode: run every plan dropped into <game dir>/scene-engine/inbox/

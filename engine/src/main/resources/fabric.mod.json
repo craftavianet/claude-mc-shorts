@@ -23,6 +23,9 @@
 	"recommends": {
 		"flashback": "*"
 	},
+	"breaks": {
+		"flashback": "<0.50.0"
+	},
 	"mixins": [
 		"sceneengine.mixins.json"
 	]

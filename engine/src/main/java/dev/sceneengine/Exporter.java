@@ -123,6 +123,8 @@ final class Exporter {
 		if (savedGui == null) savedGui = mc.options.guiScale().get();
 		mc.options.fov().set(c.fov != null ? c.fov : savedFov);
 		if (c.pov) {
+			// Flashback 0.50 reads the hotbar and XP in a new form and skips the old one ("problems" came with it)
+			if (!log.has("problems")) SceneEngine.LOG.warn("SceneEngine: camera '{}': this replay is from an older engine, its hotbar and XP bar will be empty in a pov export. Record it again for a full HUD", c.name);
 			// first person with the real HUD: show the HUD for this export and size it for a vertical video
 			if (mc.gui.hud.isHidden()) mc.gui.hud.toggle();
 			mc.options.guiScale().set(c.guiScale != null ? c.guiScale : 5);
@@ -157,7 +159,7 @@ final class Exporter {
 			double dx = c.look[0] - c.pos[0], dy = c.look[1] - c.pos[1], dz = c.look[2] - c.pos[2];
 			float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
 			float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz)));
-			FlashbackBridge.exportFixed(file, pos, yaw, pitch, start, end, plan.exportWidth, plan.exportHeight, c.fps != null ? c.fps : plan.exportFps);
+			FlashbackBridge.exportFixed(file, pos, yaw, pitch, start, end, c.width != null ? c.width : plan.exportWidth, c.height != null ? c.height : plan.exportHeight, c.fps != null ? c.fps : plan.exportFps);
 		}
 		running = true;
 		startedAt = ticks;

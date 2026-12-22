@@ -20,14 +20,13 @@ that didn't work. Follow it in order. Read the reference file for a step before 
 - `engine/README.md`: every plan field, when you need the details
 
 All paths below are inside this skill's folder (where this file is); the user's Short lives in its own folder.
-Folders: `engine/` is the Scene Engine project (mod source, `tools/scene.py`, `tools/edit.py`); `scripts/` has the
-script checker. Work in a folder named after the topic.
+Folders: `engine/` is the Scene Engine project (mod source, `tools/scene.py`, `tools/edit.py`, `tools/qc.py`,
+`tools/results.py`); `scripts/` has the script checker. Work in a folder named after the topic.
 
 ## First time on this computer: set up (do it yourself, tell the user what you're doing)
 This runs on macOS and on Windows 10/11. The user needs Minecraft Java Edition (this is meant for people who own it).
-**On Windows, type `python` wherever this skill and its references say `python3`.** Windows support hasn't been run
-on a real Windows PC yet: if a step fails there, read the error, fix what you can, and tell the user plainly that it's
-a Windows problem.
+**On Windows, type `python` wherever this skill and its references say `python3`.** Both have been used for whole
+Shorts. If a step fails, read the error, fix what you can, and tell the user plainly what it was.
 1. `python3 engine/tools/scene.py doctor` shows what's missing.
 2. Mac: if ffmpeg or whisper.cpp are missing and Homebrew is installed: `brew install ffmpeg whisper-cpp`. (No
    Homebrew: point the user to https://brew.sh and wait.) Windows: if ffmpeg is missing, `winget install Gyan.FFmpeg`
@@ -47,12 +46,17 @@ mouse while it films, so a stray click can't spoil a scene).
    use the game's default skin. Never pick a skin for them silently. Same for any other characters in the Short.
 2. **The voice:** "You can record it yourself or use ElevenLabs, up to you." Either way you need a WAV or MP3 of the
    final script.
-3. **Their channel so far**, if any (3-5 Shorts with views, or "new channel"), and any topic they already want.
+3. **Their channel so far**, if any (3-5 Shorts with views, or "new channel"), and any topic they already want. Skip
+   the channel question if there is a results ledger (step 1): it knows.
 Don't ask for anything else up front. If they already answered something, don't ask it again.
 
 ## The workflow
 
 ### Step 1: Topic and format (`references/topics.md`)
+**Read what worked first:** `python3 engine/tools/results.py report`, then `next` (the ledger is `SCENE_LEDGER` or
+`--ledger`; no ledger yet = every format is a test). Make more of the formats marked SCALE, none marked STOP, and film
+a **new format as 5 videos** before judging it: one hit or one flop proves nothing. Tell the user which of your
+pitches rest on their numbers and which are guesses.
 Pitch **5 topics**, one line each: title, format, hook sentence, why a normal player wants it. Invent them first,
 then check (search YouTube for the topic; if a big Short told it the same way, say so and offer a twist).
 Let the user pick. Don't write a script until they have.
@@ -68,7 +72,8 @@ Hook in sentence one, ~3.8-4.0 words a second, one idea per sentence, an ending 
 ear: plain spoken sentences, no colons, semicolons or brackets.
 
 ### Step 4: Proofread
-Save the script as `script.txt` (one sentence per line) and run `python3 scripts/check_script.py script.txt --wps 4.0`.
+Save the script as `script.txt` (one sentence per line) and run
+`python3 scripts/check_script.py script.txt --lang tr` (or `--lang en`: the language of the voice).
 Fix every FAIL, think about every WARN, then the manual checks in `references/script.md` part 3. The user should
 never be the one to find a repeated opener or a wrong number. Show the script; wait for their OK before filming.
 
@@ -87,6 +92,14 @@ Write one plan JSON per scene (a place and an action that several lines can shar
 the mobs, props and effects, triggered by real game events so things happen on cue, and the cameras, mostly
 `"frame"` cameras that say what to film (who, how close, which side) instead of where the camera goes. Put the
 user's skin and characters in `"looks"` / `"people"`.
+Three things to know you have (fields in `references/plans.md`):
+- **A real map as the set:** `"stage": {"type": "world", "save": "<save folder>", "at": [x, z]}` films in a copy of
+  the user's own world; the original is never opened.
+- **Several acting players:** `"cast"` with an id, skin and gear each; actions take `"who"` (walk, jump, swing, attack,
+  `duel`...). This is what makes two-character stories and fights between players possible.
+- **Menus:** `open`, `inventory`, `hover`, `click`, `close` and `command` are actions of the main player, filmed by a
+  `"pov"` camera; the editor's `"crop": "menu"` fills the frame with the menu.
+All three are new: preview, and look at every sheet.
 
 ### Step 7: Record and check
 **Preview first, export once.** A full export (especially with shaders) takes minutes per scene; a camera in a tree
@@ -114,14 +127,26 @@ known problem is still in it.
 ### Step 8: Voice and edit (`references/edit.md`)
 Put the user's voice file next to the script. Write `edit.json`: each shot starts on a phrase of the script and shows a
 named moment from a recording; captions in the Minecraft font with one coloured key word; about 3 whip pans at section
-changes; graphics only where they show something the words can't. Run `python3 engine/tools/edit.py edit.json`.
+changes; graphics only where they show something the words can't. Give shots `"shows"`: the logged labels that must be in the
+picture. A video from outside (the user's own recording) is a shot too: `"src": {"file": "clip.mp4"}` with `"start"` in
+seconds; only clips the user made or may use. Run `python3 engine/tools/edit.py edit.json`.
 
 ### Step 9: Check before showing (`references/review.md`)
-Look at `<out>_cuts.png` (a frame at every cut) and watch the first second frame by frame. Run `python3 engine/tools/check_smooth.py <out>.mp4`: it must pass (no frozen frames, no frame stepping backwards, no camera lurching fast-slow), and say any WARN seconds you looked at. Run the checklist and fix
-every problem it finds (camera fixes with `--export`, timing with a re-cut, a re-record only when nothing else
+`edit.py` checks its own work (`tools/qc.py`: enough footage for every shot, the named things in the picture, text that
+fits, sound, held or black frames) and **ends with exit code 1 on a FAIL: fix it and render again**, never pass it on
+with `--no-check`. It can't see a wall in front of the subject or judge the picture, so also open `<out>_qc.jpg` (3
+frames per shot) and watch the first second frame by frame. Run `python3 engine/tools/check_smooth.py <out>.mp4`: it
+must pass (no frozen frames, no frame stepping backwards, no camera lurching fast-slow), and say any WARN seconds you
+looked at. Run the checklist and fix every problem it finds (camera fixes with `--export`, timing with a re-cut, a re-record only when nothing else
 works), then re-check. Only then show the user, with what you checked. Never deliver a Short with a flaw you
 already listed; if one truly can't be fixed, say which and why. Deliver the MP4 plus a title, a
 description and tags.
+
+### Step 10: Write down what it was, then what it did
+At delivery: `python3 engine/tools/results.py add edit.json --format <format> --topic <topic> --title "<title>"`. Use
+the same format name every time. When it has been out 3 days, and again at 7, get the views (the user's analytics
+connector or export; reading only, never post or change anything) and
+`results.py import posts.csv`. The next step 1 starts from there.
 
 ## Ground rules
 - **No made-up facts.** If you haven't checked it, it doesn't get said.
